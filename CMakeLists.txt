@@ -227,6 +227,11 @@ target_link_libraries(gen_sieve mir)
 add_test(gen-test-loop gen_loop)
 add_test(gen-test-sieve gen_sieve)
 
+add_executable (licm_loop_scope "mir-tests/licm-loop-scope.c")
+target_include_directories(licm_loop_scope PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(licm_loop_scope mir)
+add_test(gen-test-licm-loop-scope licm_loop_scope)
+
 # ------------------ readme example test ----------------
 
 add_executable (readme_example "mir-tests/readme-example.c")

@@ -5347,6 +5347,7 @@ static int loop_invariant_p (gen_ctx_t gen_ctx, loop_node_t loop, bb_insn_t bb_i
   ssa_edge_t se;
   insn_var_iterator_t iter;
 
+  if (bb->loop_node->parent != loop) return FALSE;
   if (MIR_any_branch_code_p (insn->code) || insn->code == MIR_PHI || insn->code == MIR_RET
       || insn->code == MIR_JRET || insn->code == MIR_LABEL || MIR_call_code_p (insn->code)
       || insn->code == MIR_ALLOCA || insn->code == MIR_BSTART || insn->code == MIR_BEND
