@@ -494,6 +494,11 @@ clean-mir-interp-tests:
 
 # ------------------ MIR gen tests --------------------------
 
+.PHONY: gen-test-licm-shared-dag
+gen-test-licm-shared-dag: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/licm-shared-dag.c | $(BUILD_DIR)/mir-tests
+	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/licm-shared-dag$(EXE)
+	$(BUILD_DIR)/mir-tests/licm-shared-dag$(EXE)
+
 .PHONY: gen-test-licm-loop-scope
 gen-test-licm-loop-scope: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/licm-loop-scope.c | $(BUILD_DIR)/mir-tests
 	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/licm-loop-scope$(EXE)
@@ -505,7 +510,7 @@ gen-test-licm-loop-scope: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJ
 .PHONY: gen-test8 gen-test9 gen-test10 gen-test11 gen-test12 gen-test13 gen-test14 gen-test15 gen-test16
 .PHONY: gen-test18 gen-inlay-test gen-inline-test
 
-gen-test: gen-test-licm-loop-scope gen-test-loop gen-test-sieve gen-test-get-thunk-addr gen-issue219-test gen-inlay-test gen-inline-test gen-test1 gen-test2 gen-test3 gen-test4 gen-test5 gen-test6 gen-test7\
+gen-test: gen-test-licm-shared-dag gen-test-licm-loop-scope gen-test-loop gen-test-sieve gen-test-get-thunk-addr gen-issue219-test gen-inlay-test gen-inline-test gen-test1 gen-test2 gen-test3 gen-test4 gen-test5 gen-test6 gen-test7\
           gen-test8 gen-test9 gen-test10 gen-test11 gen-test12 gen-test13 gen-test14 gen-test15 gen-test16 gen-test18
 
 gen-test-loop: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/loop-sieve-gen.c | $(BUILD_DIR)/mir-tests
@@ -588,6 +593,7 @@ gen-inline-test: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/c2mir/c2mir.$(OBJSUFF)
 	$(BUILD_DIR)/mir-tests/inline-test
 
 clean-mir-gen-tests:
+	$(RM) $(BUILD_DIR)/mir-tests/licm-shared-dag$(EXE)
 	$(RM) $(BUILD_DIR)/mir-tests/licm-loop-scope$(EXE)
 	$(RM) $(BUILD_DIR)/mir-tests/gen-loop-test$(EXE) $(BUILD_DIR)/mir-tests/gen-sieve-test$(EXE)
 	$(RM) $(BUILD_DIR)/mir-tests/issue219$(EXE) $(BUILD_DIR)/mir-tests/gen-get-thunk-addr-test

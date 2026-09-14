@@ -227,6 +227,12 @@ target_link_libraries(gen_sieve mir)
 add_test(gen-test-loop gen_loop)
 add_test(gen-test-sieve gen_sieve)
 
+add_executable (licm_shared_dag "mir-tests/licm-shared-dag.c")
+target_include_directories(licm_shared_dag PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(licm_shared_dag mir)
+add_test(gen-test-licm-shared-dag licm_shared_dag)
+set_tests_properties(gen-test-licm-shared-dag PROPERTIES TIMEOUT 30)
+
 add_executable (licm_loop_scope "mir-tests/licm-loop-scope.c")
 target_include_directories(licm_loop_scope PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(licm_loop_scope mir)

@@ -5410,10 +5410,10 @@ static void mark_as_moved (gen_ctx_t gen_ctx, bb_insn_t bb_insn,
   gen_assert (bitmap_bit_p (loop_invariant_bb_insn_bitmap, bb_insn->index));
   while (VARR_LENGTH (bb_insn_t, temp_bb_insns2) != 0) {
     bb_insn = VARR_POP (bb_insn_t, temp_bb_insns2);
-    bitmap_set_bit_p (bb_insns_to_move_bitmap, bb_insn->index);
+    if (!bitmap_set_bit_p (bb_insns_to_move_bitmap, bb_insn->index)) continue;
     FOREACH_IN_INSN_VAR (gen_ctx, iter, bb_insn->insn, var, op_num)
     if ((se = bb_insn->insn->ops[op_num].data) != NULL
-        && bitmap_bit_p (loop_invariant_bb_insn_bitmap, bb_insn->index))
+        && bitmap_bit_p (loop_invariant_bb_insn_bitmap, se->def->index))
       VARR_PUSH (bb_insn_t, temp_bb_insns2, se->def);
   }
 }
