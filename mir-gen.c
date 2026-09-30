@@ -5288,6 +5288,8 @@ static edge_t find_loop_entry_edge (bb_t loop_entry) {
   head = DLIST_HEAD (bb_insn_t, entry_e->dst->bb_insns);
   if (tail != NULL && head != NULL && DLIST_NEXT (MIR_insn_t, tail->insn) != head->insn)
     return NULL; /* not fall through */
+  if (tail != NULL && (tail->insn->code == MIR_SWITCH || tail->insn->code == MIR_JMPI))
+    return NULL;
   return entry_e;
 }
 
