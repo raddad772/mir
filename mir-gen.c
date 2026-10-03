@@ -3410,6 +3410,9 @@ struct gvn_ctx {
   /* keys: gvn val of memory address -> list of mem exprs: last added is the first */
   HTAB (mem_expr_t) * mem_expr_tab;
   VARR (insn_nop_pair_t) * insn_nop_pairs;
+  bitmap_t reachable_bbs;
+  VARR (bb_t) * reachable_stack;
+  int reachable_bbs_valid_p;
 };
 
 #define temp_mem_insn gen_ctx->gvn_ctx->temp_mem_insn
@@ -3418,6 +3421,9 @@ struct gvn_ctx {
 #define expr_tab gen_ctx->gvn_ctx->expr_tab
 #define mem_expr_tab gen_ctx->gvn_ctx->mem_expr_tab
 #define insn_nop_pairs gen_ctx->gvn_ctx->insn_nop_pairs
+#define reachable_bbs gen_ctx->gvn_ctx->reachable_bbs
+#define reachable_stack gen_ctx->gvn_ctx->reachable_stack
+#define reachable_bbs_valid_p gen_ctx->gvn_ctx->reachable_bbs_valid_p
 
 static void dom_con_func_0 (bb_t bb) { bitmap_clear (bb->dom_in); }
 
@@ -4340,12 +4346,30 @@ static void remove_unreachable_bb_edges (gen_ctx_t gen_ctx, bb_t bb, VARR (bb_t)
   }
 }
 
+static int gvn_reachable_p (gen_ctx_t gen_ctx, bb_t bb) {
+  if (!reachable_bbs_valid_p) {
+    bitmap_clear (reachable_bbs);
+    VARR_TRUNC (bb_t, reachable_stack, 0);
+    for (bb_t b = DLIST_EL (bb_t, curr_cfg->bbs, 2); b != NULL; b = DLIST_NEXT (bb_t, b))
+      if ((b->index == 2 || b->reachable_p) && bitmap_set_bit_p (reachable_bbs, b->index))
+        VARR_PUSH (bb_t, reachable_stack, b);
+    while (VARR_LENGTH (bb_t, reachable_stack) != 0) {
+      bb_t b = VARR_POP (bb_t, reachable_stack);
+      for (edge_t e = DLIST_HEAD (out_edge_t, b->out_edges); e != NULL; e = DLIST_NEXT (out_edge_t, e))
+        if (bitmap_set_bit_p (reachable_bbs, e->dst->index)) VARR_PUSH (bb_t, reachable_stack, e->dst);
+    }
+    reachable_bbs_valid_p = TRUE;
+  }
+  return bitmap_bit_p (reachable_bbs, bb->index);
+}
+
 static void gvn_modify (gen_ctx_t gen_ctx) {
   MIR_context_t ctx = gen_ctx->ctx;
   bb_t bb;
   bb_insn_t bb_insn, mem_bb_insn, new_bb_insn, new_bb_insn2, next_bb_insn, expr_bb_insn;
   MIR_reg_t temp_reg;
   long gvn_insns_num = 0, ccp_insns_num = 0, deleted_branches_num = 0;
+  int branch_folded_p = FALSE;
   bitmap_t curr_available_mem = temp_bitmap, removed_mem = temp_bitmap3;
   MIR_func_t func = curr_func_item->u.func;
 
@@ -4357,7 +4381,9 @@ static void gvn_modify (gen_ctx_t gen_ctx) {
   while (VARR_LENGTH (bb_t, worklist) != 0) {
     bb = VARR_POP (bb_t, worklist);
     DEBUG (2, { fprintf (debug_file, "  BB%lu:\n", (unsigned long) bb->index); });
-    if (bb->index > 2 && DLIST_HEAD (in_edge_t, bb->in_edges) == NULL) {
+    if (bb->index > 2
+        && (DLIST_HEAD (in_edge_t, bb->in_edges) == NULL
+            || (branch_folded_p && !gvn_reachable_p (gen_ctx, bb)))) {
       /* Unreachable bb because of branch transformation: remove output edges
          recursively as it shorten phis in successors and this creates more opportunity for
          optimizations. But don't remove insns as their output can be used in unreachable loops
@@ -4799,6 +4825,8 @@ static void gvn_modify (gen_ctx_t gen_ctx) {
             remove_edge_phi_ops (gen_ctx, edge);
             edge->dst->flag = TRUE; /* to recalculate dst mem_av_in */
             delete_edge (gen_ctx, edge);
+            branch_folded_p = TRUE;
+            reachable_bbs_valid_p = FALSE;
             deleted_branches_num++;
           } else {
             new_insn = MIR_new_insn (ctx, MIR_JMP, insn->ops[0]); /* label is always 0-th op */
@@ -4818,6 +4846,8 @@ static void gvn_modify (gen_ctx_t gen_ctx) {
             remove_edge_phi_ops (gen_ctx, edge);
             edge->dst->flag = TRUE; /* to recalculate dst mem_av_in */
             delete_edge (gen_ctx, edge);
+            branch_folded_p = TRUE;
+            reachable_bbs_valid_p = FALSE;
           }
         } else { /* x=... and x is const => x=...; x=const */
           new_insn = MIR_new_insn (ctx, MIR_MOV, insn->ops[0], MIR_new_int_op (ctx, val));
@@ -4961,6 +4991,9 @@ static void init_gvn (gen_ctx_t gen_ctx) {
   VARR_CREATE (mem_expr_t, mem_exprs, alloc, 256);
   HTAB_CREATE (mem_expr_t, mem_expr_tab, alloc, 512, mem_expr_hash, mem_expr_eq, gen_ctx);
   VARR_CREATE (insn_nop_pair_t, insn_nop_pairs, alloc, 16);
+  reachable_bbs = bitmap_create2 (alloc, DEFAULT_INIT_BITMAP_BITS_NUM);
+  VARR_CREATE (bb_t, reachable_stack, alloc, 64);
+  reachable_bbs_valid_p = FALSE;
 }
 
 static void finish_gvn (gen_ctx_t gen_ctx) {
@@ -4970,6 +5003,8 @@ static void finish_gvn (gen_ctx_t gen_ctx) {
   VARR_DESTROY (mem_expr_t, mem_exprs);
   HTAB_DESTROY (mem_expr_t, mem_expr_tab);
   VARR_DESTROY (insn_nop_pair_t, insn_nop_pairs);
+  bitmap_destroy (reachable_bbs);
+  VARR_DESTROY (bb_t, reachable_stack);
   gen_free (gen_ctx, gen_ctx->gvn_ctx);
   gen_ctx->gvn_ctx = NULL;
 }
