@@ -149,7 +149,7 @@ void *_MIR_get_thunk (MIR_context_t ctx) { /* emit 3 doublewords for func descri
 
   VARR_CREATE (uint8_t, code, ctx->alloc, 128);
   for (int i = 0; i < max_thunk_len / 4; i++) push_insn (code, TARGET_NOP);
-  res = _MIR_publish_code (ctx, VARR_ADDR (uint8_t, code), VARR_LENGTH (uint8_t, code));
+  res = _MIR_publish_thunk (ctx, VARR_ADDR (uint8_t, code), VARR_LENGTH (uint8_t, code));
   VARR_DESTROY (uint8_t, code);
   return res;
 }

@@ -95,5 +95,6 @@ static struct MIR_code_alloc default_code_alloc = {
   .mem_map = default_mem_map,
   .mem_unmap = default_mem_unmap,
   .mem_protect = default_mem_protect,
-  .user_data = NULL
+  .user_data = NULL,
+  .mem_write_data = NULL
 };

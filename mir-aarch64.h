@@ -38,26 +38,33 @@ static const MIR_reg_t TEMP_FLOAT_HARD_REG1 = V16_HARD_REG, TEMP_FLOAT_HARD_REG2
 static const MIR_reg_t TEMP_DOUBLE_HARD_REG1 = V16_HARD_REG, TEMP_DOUBLE_HARD_REG2 = V17_HARD_REG;
 static const MIR_reg_t TEMP_LDOUBLE_HARD_REG1 = V16_HARD_REG;
 static const MIR_reg_t TEMP_LDOUBLE_HARD_REG2 = V17_HARD_REG;
+static const MIR_reg_t TEMP_V128_HARD_REG1 = V16_HARD_REG, TEMP_V128_HARD_REG2 = V17_HARD_REG;
+static const MIR_reg_t TEMP_V128_SCRATCH = V18_HARD_REG;
 
+/* v8-v15: AAPCS64 preserves only their low 64 bits across a call. */
 static inline int target_hard_reg_type_ok_p (MIR_reg_t hard_reg, MIR_type_t type) {
   assert (hard_reg <= MAX_HARD_REG);
+  if (type == MIR_T_V128)
+    return hard_reg >= V0_HARD_REG && !(hard_reg >= V8_HARD_REG && hard_reg <= V15_HARD_REG);
   return MIR_fp_type_p (type) ? hard_reg >= V0_HARD_REG : hard_reg < V0_HARD_REG;
 }
 
 static inline int target_fixed_hard_reg_p (MIR_reg_t hard_reg) {
   assert (hard_reg <= MAX_HARD_REG);
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__) /* the platform register (Android: the shadow call stack) */
   if (hard_reg == R18_HARD_REG) return TRUE;
 #endif
   return (hard_reg == R29_HARD_REG /*FP*/ || hard_reg == SP_HARD_REG
+          || hard_reg == R30_HARD_REG /* LR: leaf funcs return through it */
           || hard_reg == TEMP_INT_HARD_REG1 || hard_reg == TEMP_INT_HARD_REG2
           || hard_reg == TEMP_FLOAT_HARD_REG1 || hard_reg == TEMP_FLOAT_HARD_REG2
           || hard_reg == TEMP_DOUBLE_HARD_REG1 || hard_reg == TEMP_DOUBLE_HARD_REG2
-          || hard_reg == TEMP_LDOUBLE_HARD_REG1 || hard_reg == TEMP_LDOUBLE_HARD_REG2);
+          || hard_reg == TEMP_LDOUBLE_HARD_REG1 || hard_reg == TEMP_LDOUBLE_HARD_REG2
+          || hard_reg == TEMP_V128_SCRATCH);
 }
 
 static int target_locs_num (MIR_reg_t loc, MIR_type_t type) {
-  return loc > MAX_HARD_REG && type == MIR_T_LD ? 2 : 1;
+  return loc > MAX_HARD_REG && (type == MIR_T_LD || type == MIR_T_V128) ? 2 : 1;
 }
 
 /* Homogeneous floating-point aggregates (AAPCS64 HFAs): block arg types

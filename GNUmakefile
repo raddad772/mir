@@ -494,11 +494,6 @@ clean-mir-interp-tests:
 
 # ------------------ MIR gen tests --------------------------
 
-.PHONY: gen-test-licm-switch-entry
-gen-test-licm-switch-entry: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/licm-switch-entry.c | $(BUILD_DIR)/mir-tests
-	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/licm-switch-entry$(EXE)
-	$(BUILD_DIR)/mir-tests/licm-switch-entry$(EXE)
-
 .PHONY: gen-test-licm-shared-dag
 gen-test-licm-shared-dag: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/licm-shared-dag.c | $(BUILD_DIR)/mir-tests
 	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/licm-shared-dag$(EXE)
@@ -509,13 +504,43 @@ gen-test-licm-loop-scope: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJ
 	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/licm-loop-scope$(EXE)
 	$(BUILD_DIR)/mir-tests/licm-loop-scope$(EXE)
 
+.PHONY: gen-test-licm-switch-entry
+gen-test-licm-switch-entry: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/licm-switch-entry.c | $(BUILD_DIR)/mir-tests
+	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/licm-switch-entry$(EXE)
+	$(BUILD_DIR)/mir-tests/licm-switch-entry$(EXE)
+
+.PHONY: gen-test-memory-liveness
+gen-test-memory-liveness: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/memory-liveness.c | $(BUILD_DIR)/mir-tests
+	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/memory-liveness$(EXE)
+	$(BUILD_DIR)/mir-tests/memory-liveness$(EXE)
+
+.PHONY: gen-test-multi-output
+gen-test-multi-output: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/multi-output.c | $(BUILD_DIR)/mir-tests
+	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/multi-output$(EXE)
+	$(BUILD_DIR)/mir-tests/multi-output$(EXE)
+
+.PHONY: gen-test-mmx-immediate-shifts
+gen-test-mmx-immediate-shifts: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/mmx-immediate-shifts.c | $(BUILD_DIR)/mir-tests
+	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/mmx-immediate-shifts$(EXE)
+	$(BUILD_DIR)/mir-tests/mmx-immediate-shifts$(EXE)
+
+.PHONY: gen-test-packed-f32
+gen-test-packed-f32: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/packed-f32.c | $(BUILD_DIR)/mir-tests
+	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/packed-f32$(EXE)
+	$(BUILD_DIR)/mir-tests/packed-f32$(EXE)
+
+.PHONY: gen-test-native-seam-combine
+gen-test-native-seam-combine: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/native-seam-combine.c | $(BUILD_DIR)/mir-tests
+	$(COMPILE_AND_LINK) $^ $(LDLIBS) $(EXEO)$(BUILD_DIR)/mir-tests/native-seam-combine$(EXE)
+	$(BUILD_DIR)/mir-tests/native-seam-combine$(EXE)
+
 .PHONY: clean-mir-gen-tests
 .PHONY: gen-test gen-test-loop gen-test-sieve gen-issue219-test gen-test-get-thunk-addr
 .PHONY: gen-test1 gen-test2 gen-test3 gen-test4 gen-test5 gen-test6 gen-test7
 .PHONY: gen-test8 gen-test9 gen-test10 gen-test11 gen-test12 gen-test13 gen-test14 gen-test15 gen-test16
 .PHONY: gen-test18 gen-inlay-test gen-inline-test
 
-gen-test: gen-test-licm-switch-entry gen-test-licm-shared-dag gen-test-licm-loop-scope gen-test-loop gen-test-sieve gen-test-get-thunk-addr gen-issue219-test gen-inlay-test gen-inline-test gen-test1 gen-test2 gen-test3 gen-test4 gen-test5 gen-test6 gen-test7\
+gen-test: gen-test-licm-shared-dag gen-test-licm-loop-scope gen-test-licm-switch-entry gen-test-memory-liveness gen-test-multi-output gen-test-mmx-immediate-shifts gen-test-packed-f32 gen-test-native-seam-combine gen-test-loop gen-test-sieve gen-test-get-thunk-addr gen-issue219-test gen-inlay-test gen-inline-test gen-test1 gen-test2 gen-test3 gen-test4 gen-test5 gen-test6 gen-test7\
           gen-test8 gen-test9 gen-test10 gen-test11 gen-test12 gen-test13 gen-test14 gen-test15 gen-test16 gen-test18
 
 gen-test-loop: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/mir-gen.$(OBJSUFF) $(SRC_DIR)/mir-tests/loop-sieve-gen.c | $(BUILD_DIR)/mir-tests
@@ -598,9 +623,13 @@ gen-inline-test: $(BUILD_DIR)/mir.$(OBJSUFF) $(BUILD_DIR)/c2mir/c2mir.$(OBJSUFF)
 	$(BUILD_DIR)/mir-tests/inline-test
 
 clean-mir-gen-tests:
-	$(RM) $(BUILD_DIR)/mir-tests/licm-switch-entry$(EXE)
 	$(RM) $(BUILD_DIR)/mir-tests/licm-shared-dag$(EXE)
 	$(RM) $(BUILD_DIR)/mir-tests/licm-loop-scope$(EXE)
+	$(RM) $(BUILD_DIR)/mir-tests/memory-liveness$(EXE)
+	$(RM) $(BUILD_DIR)/mir-tests/mmx-immediate-shifts$(EXE)
+	$(RM) $(BUILD_DIR)/mir-tests/multi-output$(EXE)
+	$(RM) $(BUILD_DIR)/mir-tests/packed-f32$(EXE)
+	$(RM) $(BUILD_DIR)/mir-tests/native-seam-combine$(EXE)
 	$(RM) $(BUILD_DIR)/mir-tests/gen-loop-test$(EXE) $(BUILD_DIR)/mir-tests/gen-sieve-test$(EXE)
 	$(RM) $(BUILD_DIR)/mir-tests/issue219$(EXE) $(BUILD_DIR)/mir-tests/gen-get-thunk-addr-test
 	$(RM) $(BUILD_DIR)/mir-tests/inlay-test$(EXE) $(BUILD_DIR)/mir-tests/inline-test$(EXE)
@@ -876,10 +905,6 @@ gcc-test:
 
 clang-test:
 	$(SHELL) $(SRC_DIR)/c-tests/runtests.sh $(SRC_DIR)/c-tests/use-clang
-
-# Comparison of gcc, c2m, wasmer, wasmtime on ogg encoding.  You need wasi-clang script calling clang from wasi-sdk.
-oggenc-bench:
-	$(SHELL) $(SRC_DIR)/c-benchmarks/run-oggenc.sh
 
 # Very long testing (hours and hours):
 csmith: csmith-c2m-gcc csmith-c2m

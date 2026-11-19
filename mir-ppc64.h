@@ -48,6 +48,7 @@ static const MIR_reg_t TEMP_FLOAT_HARD_REG1 = F11_HARD_REG, TEMP_FLOAT_HARD_REG2
 static const MIR_reg_t TEMP_DOUBLE_HARD_REG1 = F11_HARD_REG, TEMP_DOUBLE_HARD_REG2 = F12_HARD_REG;
 static const MIR_reg_t TEMP_LDOUBLE_HARD_REG1 = F11_HARD_REG;  //???
 static const MIR_reg_t TEMP_LDOUBLE_HARD_REG2 = F12_HARD_REG;
+static const MIR_reg_t TEMP_V128_HARD_REG1 = MIR_NON_VAR, TEMP_V128_HARD_REG2 = MIR_NON_VAR;
 
 static inline int target_hard_reg_type_ok_p (MIR_reg_t hard_reg, MIR_type_t type) {
   assert (hard_reg <= MAX_HARD_REG);

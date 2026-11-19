@@ -166,7 +166,7 @@ void *_MIR_get_thunk (MIR_context_t ctx) {
 
   VARR_CREATE (uint8_t, code, ctx->alloc, 128);
   for (int i = 0; i < max_thunk_len; i++) VARR_PUSH (uint8_t, code, 0);
-  res = _MIR_publish_code (ctx, VARR_ADDR (uint8_t, code), VARR_LENGTH (uint8_t, code));
+  res = _MIR_publish_thunk (ctx, VARR_ADDR (uint8_t, code), VARR_LENGTH (uint8_t, code));
   VARR_DESTROY (uint8_t, code);
   return res;
 }

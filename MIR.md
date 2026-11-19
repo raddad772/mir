@@ -394,6 +394,8 @@
     | `MIR_I2F`, `MIR_I2D`, `MIR_I2LD`     | 2    | transforming 64-bit integer into a floating point value         |
     | `MIR_UI2F`, `MIR_UI2D`, `MIR_UI2LD`  | 2    | transforming unsigned 64-bit integer into a floating point value|
     | `MIR_FNEG`, `MIR_DNEG`, `MIR_LDNEG`  | 2    | changing sign of floating point value                           |
+    | `MIR_FSQRT`, `MIR_DSQRT`              | 2    | single/double precision square root                             |
+    | `MIR_FROUNDN/M/P/Z`                    | 2    | explicit-direction single-precision integral rounding           |
     | `MIR_FADD`, `MIR_FSUB`               | 3    | **single** precision addition and subtraction                   |
     | `MIR_DADD`, `MIR_DSUB`               | 3    | **double** precision addition and subtraction                   |
     | `MIR_LDADD`, `MIR_LDSUB`             | 3    | **long double** addition and subtraction                        |

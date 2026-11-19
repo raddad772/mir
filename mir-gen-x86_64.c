@@ -6,7 +6,25 @@
 
 #include "mir-x86_64.h"
 
+#define TEMP_FLOAT_HARD_REG1 (gen_ctx->x86_guest_xmm ? XMM12_HARD_REG : TEMP_FLOAT_HARD_REG1)
+#define TEMP_FLOAT_HARD_REG2 (gen_ctx->x86_guest_xmm ? XMM13_HARD_REG : TEMP_FLOAT_HARD_REG2)
+#define TEMP_DOUBLE_HARD_REG1 (gen_ctx->x86_guest_xmm ? XMM12_HARD_REG : TEMP_DOUBLE_HARD_REG1)
+#define TEMP_DOUBLE_HARD_REG2 (gen_ctx->x86_guest_xmm ? XMM13_HARD_REG : TEMP_DOUBLE_HARD_REG2)
+#define TEMP_V128_HARD_REG1 (gen_ctx->x86_guest_xmm ? XMM12_HARD_REG : TEMP_V128_HARD_REG1)
+#define TEMP_V128_HARD_REG2 (gen_ctx->x86_guest_xmm ? XMM13_HARD_REG : TEMP_V128_HARD_REG2)
+#define target_fixed_hard_reg_p(h) \
+  (target_fixed_hard_reg_p (h) || (gen_ctx->x86_guest_xmm \
+   && (((h) >= XMM0_HARD_REG && (h) <= XMM7_HARD_REG) \
+       || ((h) >= XMM12_HARD_REG && (h) <= XMM15_HARD_REG))))
+
+#define MOVDQA_CODE 0
+
 static const MIR_reg_t FP_HARD_REG = BP_HARD_REG;
+
+#define TARGET_HAS_STACK_OPERAND_INSNS 1
+static int target_stack_operand_insn_p (MIR_insn_t insn) {
+  return insn->code >= MIR_F32ADD && insn->code <= MIR_I32X2TOF32;
+}
 
 static inline MIR_reg_t target_nth_loc (MIR_reg_t loc, MIR_type_t type MIR_UNUSED, int n) {
   return loc + n;
@@ -15,12 +33,18 @@ static inline MIR_reg_t target_nth_loc (MIR_reg_t loc, MIR_type_t type MIR_UNUSE
 static inline int target_call_used_hard_reg_p (MIR_reg_t hard_reg, MIR_type_t type MIR_UNUSED) {
   assert (hard_reg <= MAX_HARD_REG);
 #ifndef _WIN32
-  return !(hard_reg == BX_HARD_REG || (hard_reg >= R12_HARD_REG && hard_reg <= R15_HARD_REG));
+  return !(hard_reg == BP_HARD_REG || hard_reg == BX_HARD_REG || (hard_reg >= R12_HARD_REG && hard_reg <= R15_HARD_REG));
 #else
-  return !(hard_reg == BX_HARD_REG || hard_reg == SI_HARD_REG || hard_reg == DI_HARD_REG
+  return !(hard_reg == BP_HARD_REG || hard_reg == BX_HARD_REG || hard_reg == SI_HARD_REG || hard_reg == DI_HARD_REG
            || (hard_reg >= R12_HARD_REG && hard_reg <= R15_HARD_REG)
            || (hard_reg >= XMM6_HARD_REG && hard_reg <= XMM15_HARD_REG));
 #endif
+}
+
+#define TARGET_HAS_LIGHT_CALLS 1
+#define TARGET_EXPLICIT_PINNED_CALL_SAVES 1
+static inline int target_light_call_clobbered_p (MIR_reg_t hard_reg) {
+  return hard_reg == AX_HARD_REG || (hard_reg >= XMM0_HARD_REG && hard_reg <= XMM5_HARD_REG);
 }
 
 /* Stack layout (sp refers to the last reserved stack slot address)
@@ -72,7 +96,30 @@ static const MIR_insn_code_t target_io_dup_op_insn_codes[] = {
   MIR_DDIV,  MIR_LDDIV, MIR_AND,    MIR_ANDS,       MIR_OR,    MIR_ORS,   MIR_XOR,   MIR_XORS,
   MIR_LSH,   MIR_LSHS,  MIR_RSH,    MIR_RSHS,       MIR_URSH,  MIR_URSHS, MIR_NEG,   MIR_NEGS,
   MIR_FNEG,  MIR_DNEG,  MIR_LDNEG,  MIR_ADDO,       MIR_ADDOS, MIR_SUBO,  MIR_SUBOS, MIR_MULO,
-  MIR_MULOS, MIR_UMULO, MIR_UMULOS, MIR_INSN_BOUND,
+  MIR_MULOS, MIR_UMULO, MIR_UMULOS,
+  /* SSE2: destructive destinations, unlike AArch64. */
+  MIR_MMX_PADDUSW, MIR_MMX_PADDW, MIR_MMX_PADDD, MIR_MMX_PMULHW,
+  MIR_MMX_PMADDWD, MIR_MMX_PUNPCKLWD, MIR_MMX_PUNPCKLDQ, MIR_MMX_PAND,
+  MIR_MMX_PADDSSW, MIR_MMX_PACKSSDW, MIR_MMX_PUNPCKLBW, MIR_MMX_PUNPCKHBW,
+  MIR_MMX_PUNPCKHWD, MIR_MMX_PUNPCKHDQ, MIR_MMX_PACKSSWB, MIR_MMX_PACKUSWB,
+  MIR_MMX_PCMPGTB, MIR_MMX_PCMPGTW, MIR_MMX_PCMPGTD, MIR_MMX_PCMPEQB,
+  MIR_MMX_PCMPEQW, MIR_MMX_PCMPEQD, MIR_MMX_PMULLW, MIR_MMX_PSUBUSB,
+  MIR_MMX_PSUBUSW, MIR_MMX_PADDUSB, MIR_MMX_PANDN, MIR_MMX_POR,
+  MIR_MMX_PXOR, MIR_MMX_PSUBSB, MIR_MMX_PSUBSW, MIR_MMX_PADDSB,
+  MIR_MMX_PSUBB, MIR_MMX_PSUBW, MIR_MMX_PSUBD, MIR_MMX_PADDB,
+  MIR_MMX_PMINUB, MIR_MMX_PMAXUB, MIR_MMX_PAVGB, MIR_MMX_PAVGW,
+  MIR_MMX_PMULHUW, MIR_MMX_PMINSW, MIR_MMX_PMAXSW, MIR_MMX_PSADBW,
+  MIR_MMX_PSRLW, MIR_MMX_PSRAW, MIR_MMX_PSLLW, MIR_MMX_PSRLD,
+  MIR_MMX_PSRAD, MIR_MMX_PSLLD, MIR_MMX_PSRLQ, MIR_MMX_PSLLQ,
+  MIR_MMX_VPSRLW, MIR_MMX_VPSRAW, MIR_MMX_VPSLLW, MIR_MMX_VPSRLD,
+  MIR_MMX_VPSRAD, MIR_MMX_VPSLLD, MIR_MMX_VPSRLQ, MIR_MMX_VPSLLQ,
+  MIR_VAND, MIR_VOR, MIR_VXOR, MIR_VANDN, MIR_VADD32, MIR_VSUB32, MIR_VSHL32I, MIR_VUSHR32I,
+  MIR_VCMEQ32, MIR_VCMHI32, MIR_VFADD32, MIR_VFSUB32, MIR_VFMUL32, MIR_VFDIV32,
+  MIR_VFADD32S, MIR_VFSUB32S, MIR_VFMUL32S, MIR_VFDIV32S, MIR_VFSQRT32S,
+  MIR_VFCMEQ32, MIR_VFCMGT32, MIR_VFCMGE32, MIR_VZIP1_32, MIR_VZIP2_32, MIR_VSHUF32,
+  MIR_VINSLO64, MIR_VINSHI64, MIR_VINSLOD, MIR_VINS32, MIR_VSSHR32I, MIR_VCMGT32,
+  MIR_VADD64, MIR_VSUB64, MIR_VCMGT64, MIR_VSHL64I, MIR_VUSHR64I, MIR_VSSHR64I,
+  MIR_INSN_BOUND,
 };
 
 static MIR_insn_code_t get_ext_code (MIR_type_t type) {
@@ -168,6 +215,7 @@ static void gen_mov (gen_ctx_t gen_ctx, MIR_insn_t anchor, MIR_insn_code_t code,
 }
 
 static void prohibit_omitting_fp (gen_ctx_t gen_ctx);
+static int reserve_fixed_outgoing_args (gen_ctx_t gen_ctx, size_t size);
 
 static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
   MIR_context_t ctx = gen_ctx->ctx;
@@ -187,6 +235,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
   MIR_insn_code_t new_insn_code, ext_code;
   MIR_insn_t new_insn, prev_insn, next_insn, ext_insn;
   MIR_insn_t prev_call_insn = DLIST_PREV (MIR_insn_t, call_insn);
+  MIR_insn_t guest_xmm_restore = DLIST_NEXT (MIR_insn_t, call_insn);
   uint32_t n_iregs, n_xregs, n_fregs;
 
   assert (prev_call_insn != NULL);
@@ -509,6 +558,26 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
 #ifdef _WIN32
   if (block_offset > arg_stack_size) arg_stack_size = block_offset;
 #endif
+  if (gen_ctx->x86_guest_xmm && call_insn->code == MIR_CALL) {
+    size_t spill = (arg_stack_size + 15) / 16 * 16;
+    arg_stack_size = spill + 8 * 16;
+    if (!reserve_fixed_outgoing_args (gen_ctx, arg_stack_size))
+      MIR_get_error_func (ctx) (MIR_hard_reg_error, "guest XMM calls require fixed-SP functions");
+    MIR_insn_t save_anchor = DLIST_NEXT (MIR_insn_t, prev_call_insn);
+    for (unsigned n = 0; n < 8; ++n) {
+      MIR_op_t mem = _MIR_new_var_mem_op (ctx, MIR_T_D, spill + n * 16,
+                                        SP_HARD_REG, MIR_NON_VAR, 1);
+      MIR_op_t reg = _MIR_new_var_op (ctx, XMM0_HARD_REG + n);
+      gen_add_insn_before (gen_ctx, save_anchor,
+        _MIR_new_unspec_insn (ctx, 3, MIR_new_int_op (ctx, MOVDQA_CODE), mem, reg));
+      gen_add_insn_before (gen_ctx, guest_xmm_restore,
+        _MIR_new_unspec_insn (ctx, 3, MIR_new_int_op (ctx, MOVDQA_CODE), reg, mem));
+    }
+    MIR_op_t live[8];
+    for (unsigned n = 0; n < 8; ++n) live[n] = _MIR_new_var_op (ctx, XMM0_HARD_REG + n);
+    gen_add_insn_before (gen_ctx, guest_xmm_restore, MIR_new_insn_arr (ctx, MIR_USE, 8, live));
+  }
+  if (reserve_fixed_outgoing_args (gen_ctx, arg_stack_size)) return;
   if (arg_stack_size != 0) { /* allocate/deallocate stack for args passed on stack */
     arg_stack_size = (arg_stack_size + 15) / 16 * 16; /* make it of several 16 bytes */
     new_insn
@@ -624,8 +693,6 @@ struct label_ref {
 typedef struct label_ref label_ref_t;
 DEF_VARR (label_ref_t);
 
-#define MOVDQA_CODE 0
-
 struct call_ref {
   MIR_item_t ref_func_item; /* func where the ref is located and referenced func */
   uint8_t *call_addr;       /* addr of rex call disp32(rip) or call *disp32(rip) */
@@ -635,7 +702,8 @@ typedef struct call_ref call_ref_t;
 DEF_VARR (call_ref_t);
 
 struct target_ctx {
-  unsigned char alloca_p, block_arg_func_p, leaf_p, keep_fp_p;
+  unsigned char alloca_p, block_arg_func_p, leaf_p, keep_fp_p, fixed_sp_p;
+  size_t outgoing_args_size;
   int start_sp_from_bp_offset;
   MIR_insn_t temp_jump;
   int temp_jump_pat_ind;
@@ -650,6 +718,8 @@ struct target_ctx {
   VARR (call_ref_t) * call_refs;
 };
 
+#define fixed_sp_p gen_ctx->target_ctx->fixed_sp_p
+#define outgoing_args_size gen_ctx->target_ctx->outgoing_args_size
 #define alloca_p gen_ctx->target_ctx->alloca_p
 #define block_arg_func_p gen_ctx->target_ctx->block_arg_func_p
 #define leaf_p gen_ctx->target_ctx->leaf_p
@@ -669,13 +739,20 @@ struct target_ctx {
 
 static void prohibit_omitting_fp (gen_ctx_t gen_ctx) { keep_fp_p = TRUE; }
 
+static int reserve_fixed_outgoing_args (gen_ctx_t gen_ctx, size_t size) {
+  if (!fixed_sp_p) return FALSE;
+  size = (size + 15) / 16 * 16;
+  if (outgoing_args_size < size) outgoing_args_size = size;
+  return TRUE;
+}
+
 static MIR_disp_t target_get_stack_slot_offset (gen_ctx_t gen_ctx, MIR_type_t type,
                                                 MIR_reg_t slot) {
   /* slot is 0, 1, ... */
   if (keep_fp_p)
-    return -((MIR_disp_t) (slot + (type == MIR_T_LD ? 2 : 1)) * 8
+    return -((MIR_disp_t) (slot + (type == MIR_T_LD || type == MIR_T_V128 ? 2 : 1)) * 8
              + (curr_func_item->u.func->vararg_p ? reg_save_area_size : 0));
-  return (MIR_disp_t) slot * 8;
+  return (MIR_disp_t) (slot * 8 + outgoing_args_size);
 }
 
 static MIR_reg_t target_get_stack_slot_base_reg (gen_ctx_t gen_ctx) {
@@ -692,6 +769,15 @@ static void prepend_insn (gen_ctx_t gen_ctx, MIR_insn_t new_insn) {
   create_new_bb_insns (gen_ctx, NULL, DLIST_NEXT (MIR_insn_t, new_insn), NULL);
 }
 
+static MIR_reg_t tied_physical (gen_ctx_t gen_ctx, MIR_reg_t reg) {
+  const char *name;
+  if (reg == MIR_NON_VAR || reg <= MAX_HARD_REG) return reg;
+  name = MIR_reg_hard_reg_name (gen_ctx->ctx, reg - MAX_HARD_REG, curr_func_item->u.func);
+  return name == NULL ? MIR_NON_VAR : (MIR_reg_t) _MIR_get_hard_reg (gen_ctx->ctx, name);
+}
+
+static void target_get_early_clobbered_hard_regs (MIR_insn_t insn, MIR_reg_t *hr1, MIR_reg_t *hr2);
+
 static void target_machinize (gen_ctx_t gen_ctx) {
   MIR_context_t ctx = gen_ctx->ctx;
   MIR_func_t func;
@@ -704,6 +790,17 @@ static void target_machinize (gen_ctx_t gen_ctx) {
 
   assert (curr_func_item->item_type == MIR_func_item);
   func = curr_func_item->u.func;
+  bitmap_t pinned = _MIR_get_module_global_var_hard_regs (ctx, curr_func_item->module);
+  fixed_sp_p = FALSE;
+  if (func->global_vars != NULL)
+    for (size_t n = 0; n < VARR_LENGTH (MIR_var_t, func->global_vars); ++n) {
+      MIR_reg_t reg = MIR_reg (ctx, VARR_GET (MIR_var_t, func->global_vars, n).name, func);
+      const char *name = MIR_reg_hard_reg_name (ctx, reg, func);
+      if (name != NULL && strcmp (name, "rbp") == 0) fixed_sp_p = TRUE;
+    }
+  outgoing_args_size = 0;
+  if (fixed_sp_p && (func->vararg_p || func->nargs > 4))
+    MIR_get_error_func (ctx) (MIR_hard_reg_error, "tied BP requires a fixed-SP register-argument function");
   block_arg_func_p = FALSE;
   start_sp_from_bp_offset = 8;
   keep_fp_p = func->vararg_p;
@@ -840,7 +937,57 @@ static void target_machinize (gen_ctx_t gen_ctx) {
   for (insn = DLIST_HEAD (MIR_insn_t, func->insns); insn != NULL; insn = next_insn) {
     next_insn = DLIST_NEXT (MIR_insn_t, insn);
     code = insn->code;
+    MIR_reg_t pin_save[16], pin_output[16], pin_dest[16];
+    unsigned protect = 0;
+    for (unsigned h = 0; h < 16; ++h) pin_save[h] = pin_output[h] = pin_dest[h] = MIR_NON_VAR;
+    if (code == MIR_CALL || code == MIR_INLINE || code == MIR_INLAY) {
+      for (unsigned h = 0; h < 16; ++h)
+        if (target_call_used_hard_reg_p (h, MIR_T_I64)) protect |= 1u << h;
+    } else if (code == MIR_LSH || code == MIR_RSH || code == MIR_URSH
+               || code == MIR_LSHS || code == MIR_RSHS || code == MIR_URSHS) {
+      protect = 1u << CX_HARD_REG;
+    } else if (code == MIR_DIV || code == MIR_UDIV || code == MIR_DIVS || code == MIR_UDIVS
+               || code == MIR_MOD || code == MIR_UMOD || code == MIR_MODS || code == MIR_UMODS
+               || code == MIR_UMULO || code == MIR_UMULOS) {
+      protect = (1u << AX_HARD_REG) | (1u << DX_HARD_REG);
+    }
+    MIR_reg_t early1, early2;
+    target_get_early_clobbered_hard_regs (insn, &early1, &early2);
+    if (early1 < 16) protect |= 1u << early1;
+    if (early2 < 16) protect |= 1u << early2;
+    for (unsigned h = 0; h < 16; ++h) {
+      if (!(protect & (1u << h)) || pinned == NULL || !bitmap_bit_p (pinned, h)) continue;
+      pin_save[h] = gen_new_temp_reg (gen_ctx, MIR_T_I64, func);
+      gen_mov (gen_ctx, insn, MIR_MOV, _MIR_new_var_op (ctx, pin_save[h]), _MIR_new_var_op (ctx, h));
+    }
+    for (size_t n = 0; n < MIR_insn_nops (ctx, insn); ++n) {
+      MIR_op_t *op = &insn->ops[n];
+      int out;
+      MIR_insn_op_mode (ctx, insn, n, &out);
+      if (op->mode == MIR_OP_VAR) {
+        MIR_reg_t h = tied_physical (gen_ctx, op->u.var);
+        if (h >= 16 || pin_save[h] == MIR_NON_VAR) continue;
+        if (!out) op->u.var = pin_save[h];
+        else {
+          pin_dest[h] = op->u.var;
+          op->u.var = pin_output[h] = gen_new_temp_reg (gen_ctx, MIR_T_I64, func);
+        }
+      } else if (op->mode == MIR_OP_VAR_MEM) {
+        MIR_reg_t h = tied_physical (gen_ctx, op->u.var_mem.base);
+        if (h < 16 && pin_save[h] != MIR_NON_VAR) op->u.var_mem.base = pin_save[h];
+        h = tied_physical (gen_ctx, op->u.var_mem.index);
+        if (h < 16 && pin_save[h] != MIR_NON_VAR) op->u.var_mem.index = pin_save[h];
+      }
+    }
     switch (code) {
+    case MIR_VBSL: {
+      MIR_op_t t = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_V128, func));
+      gen_add_insn_before (gen_ctx, insn, MIR_new_insn (ctx, MIR_VXOR, t, insn->ops[2], insn->ops[3]));
+      gen_add_insn_before (gen_ctx, insn, MIR_new_insn (ctx, MIR_VAND, t, t, insn->ops[1]));
+      gen_add_insn_before (gen_ctx, insn, MIR_new_insn (ctx, MIR_VXOR, insn->ops[0], t, insn->ops[3]));
+      gen_delete_insn (gen_ctx, insn);
+      break;
+    }
     case MIR_UI2F:
     case MIR_UI2D:
     case MIR_UI2LD:
@@ -950,7 +1097,10 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       gen_delete_insn (gen_ctx, insn);
       break;
     }
-    case MIR_ALLOCA: keep_fp_p = alloca_p = TRUE; break;
+    case MIR_ALLOCA:
+      if (fixed_sp_p)
+        MIR_get_error_func (ctx) (MIR_hard_reg_error, "tied BP does not permit dynamic stack allocation");
+      keep_fp_p = alloca_p = TRUE; break;
     case MIR_RET: {
       /* In simplify we already transformed code for one return insn
          and added extension in return (if any).  */
@@ -1137,6 +1287,14 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       }
       break;
     }
+    for (unsigned h = 0; h < 16; ++h) {
+      if (pin_save[h] == MIR_NON_VAR) continue;
+      gen_mov (gen_ctx, next_insn, MIR_MOV, _MIR_new_var_op (ctx, h), _MIR_new_var_op (ctx, pin_save[h]));
+    }
+    for (unsigned h = 0; h < 16; ++h) {
+      if (pin_output[h] == MIR_NON_VAR) continue;
+      gen_mov (gen_ctx, next_insn, MIR_MOV, _MIR_new_var_op (ctx, pin_dest[h]), _MIR_new_var_op (ctx, pin_output[h]));
+    }
   }
 }
 
@@ -1178,6 +1336,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
 #ifdef _WIN32
   for (; i <= XMM15_HARD_REG; i++)
     if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+        && !(gen_ctx->x86_guest_xmm && i < XMM8_HARD_REG)
         && bitmap_bit_p (used_hard_regs, i))
       saved_hard_regs_size += 16;
 #endif
@@ -1215,8 +1374,11 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
   }
 #endif
   service_area_size = func->vararg_p ? reg_save_area_size : 0;
-  if (!func->jret_p) service_area_size += 8; /* return address */
-  stack_slots_size = stack_slots_num * 8;
+  if (!func->jret_p) service_area_size += 8;
+  else if (keep_fp_p) {
+    service_area_size += 16;
+  }
+  stack_slots_size = stack_slots_num * 8 + outgoing_args_size;
   if (!keep_fp_p) stack_slots_size = (stack_slots_size + 15) / 16 * 16;
   /* stack slots, and saved regs as multiple of 16 bytes: */
   block_size = (stack_slots_size + saved_hard_regs_size + 15) / 16 * 16;
@@ -1262,6 +1424,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
 #ifdef _WIN32
   for (i = XMM0_HARD_REG; i <= XMM15_HARD_REG; i++)
     if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+        && !(gen_ctx->x86_guest_xmm && i < XMM8_HARD_REG)
         && bitmap_bit_p (used_hard_regs, i)) {
       new_insn = _MIR_new_unspec_insn (ctx, 3, MIR_new_int_op (ctx, MOVDQA_CODE),
                                        _MIR_new_var_mem_op (ctx, MIR_T_D, offset, base_reg,
@@ -1281,16 +1444,15 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
       gen_add_insn_before (gen_ctx, anchor, new_insn); /* disp(bp|sp) = saved hard reg */
       offset += 8;
     }
-  /* Epilogue: */
   for (anchor = DLIST_TAIL (MIR_insn_t, func->insns); anchor != NULL;
-       anchor = DLIST_PREV (MIR_insn_t, anchor))
-    if (anchor->code == MIR_RET || anchor->code == MIR_JRET) break;
-  if (anchor == NULL) return;
+       anchor = DLIST_PREV (MIR_insn_t, anchor)) {
+    if (anchor->code != MIR_RET && anchor->code != MIR_JRET) continue;
   /* Restoring hard registers: */
   offset = keep_fp_p ? -bp_saved_reg_offset : (int64_t) stack_slots_size;
 #ifdef _WIN32
   for (i = XMM0_HARD_REG; i <= XMM15_HARD_REG; i++)
     if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+        && !(gen_ctx->x86_guest_xmm && i < XMM8_HARD_REG)
         && bitmap_bit_p (used_hard_regs, i)) {
       new_insn = _MIR_new_unspec_insn (ctx, 3, MIR_new_int_op (ctx, MOVDQA_CODE),
                                        _MIR_new_var_op (ctx, (MIR_reg_t) i),
@@ -1330,6 +1492,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
                              _MIR_new_var_mem_op (ctx, MIR_T_I64, -8, SP_HARD_REG, MIR_NON_VAR, 1));
     gen_add_insn_before (gen_ctx, anchor, new_insn); /* bp = -8(sp) */
 #endif
+  }
   }
 }
 
@@ -1466,40 +1629,40 @@ struct pattern {
     {ICODE, "r m2 i2", "Y 81 /7 m1 I2; Y " SETX " S0", 0}, /* cmp m1,i2;...*/
 
 #define FEQ(ICODE, V, SET_OPCODE)                                                            \
-  /*xor %eax,%eax;ucomiss r1,{r,m2};mov V,%edx;set[n]p r0;cmovne %rdx,%rax; mov %rax,r0:  */ \
+  /*xor %r8d,%r8d;ucomiss r1,{r,m2};mov V,%r9d;set[n]p r0;cmovne %r9,%r8; mov %r8,r0:  */ \
   {ICODE, "r r r",                                                                           \
-   "33 h0 H0; 0F 2E r1 R2; BA " V "; " SET_OPCODE " H0; X 0F 45 h0 H2; X 8B r0 H0", 0},      \
+   "Y 33 h8 H8; Y 0F 2E r1 R2; Y B8 +h9 " V "; Y " SET_OPCODE " H8; X 0F 45 h8 H9; X 8B r0 H8", 0},      \
     {ICODE, "r r md",                                                                        \
-     "33 h0 H0; 0F 2E r1 m2; BA " V "; " SET_OPCODE " H0; X 0F 45 h0 H2; X 8B r0 H0", 0},
+     "Y 33 h8 H8; Y 0F 2E r1 m2; Y B8 +h9 " V "; Y " SET_OPCODE " H8; X 0F 45 h8 H9; X 8B r0 H8", 0},
 
 #define DEQ(ICODE, V, SET_OPCODE)                                                            \
-  /*xor %eax,%eax;ucomisd r1,{r,m2};mov V,%edx;set[n]p r0;cmovne %rdx,%rax; mov %rax,r0:  */ \
+  /*xor %r8d,%r8d;ucomisd r1,{r,m2};mov V,%r9d;set[n]p r0;cmovne %r9,%r8; mov %r8,r0:  */ \
   {ICODE, "r r r",                                                                           \
-   "33 h0 H0; 66 Y 0F 2E r1 R2; BA " V "; " SET_OPCODE " H0; X 0F 45 h0 H2; X 8B r0 H0", 0}, \
+   "Y 33 h8 H8; 66 Y 0F 2E r1 R2; Y B8 +h9 " V "; Y " SET_OPCODE " H8; X 0F 45 h8 H9; X 8B r0 H8", 0}, \
     {ICODE, "r r md",                                                                        \
-     "33 h0 H0; 66 Y 0F 2E r1 m2; BA " V "; " SET_OPCODE " H0; X 0F 45 h0 H2; X 8B r0 H0", 0},
+     "Y 33 h8 H8; 66 Y 0F 2E r1 m2; Y B8 +h9 " V "; Y " SET_OPCODE " H8; X 0F 45 h8 H9; X 8B r0 H8", 0},
 
 #define LDEQ(ICODE, V, SET_OPCODE)                                     \
-  /*fld m2;fld m1;xor %eax,%eax;fucomip st,st(1);fstp %st;mov V,%edx;  \
-    set[n]p r0;cmovne %rdx,%rax;mov %rax,r0: */                        \
+  /*fld m2;fld m1;xor %r8d,%r8d;fucomip st,st(1);fstp %st;mov V,%r9d;  \
+    set[n]p r0;cmovne %r9,%r8;mov %r8,r0: */                        \
   {ICODE, "r mld mld",                                                 \
-   "DB /5 m2; DB /5 m1; 33 h0 H0; DF E9; DD D8; BA " V "; " SET_OPCODE \
-   " H0; X 0F 45 h0 H2; X 8B r0 H0",                                   \
+   "DB /5 m2; DB /5 m1; Y 33 h8 H8; DF E9; DD D8; Y B8 +h9 " V "; Y " SET_OPCODE \
+   " H8; X 0F 45 h8 H9; X 8B r0 H8",                                   \
    0},
 
 #define FCMP(ICODE, SET_OPCODE)                                                 \
-  /*xor %eax,%eax;ucomiss r1,r2;setx az; mov %rax,r0:  */                       \
-  {ICODE, "r r r", "33 h0 H0; Y 0F 2E r1 R2; " SET_OPCODE " H0;X 8B r0 H0", 0}, \
-    {ICODE, "r r mf", "33 h0 H0; Y 0F 2E r1 m2; " SET_OPCODE " H0;X 8B r0 H0", 0},
+  /*xor %r8d,%r8d;ucomiss r1,r2;setx az; mov %r8,r0:  */                       \
+  {ICODE, "r r r", "Y 33 h8 H8; Y 0F 2E r1 R2; Y " SET_OPCODE " H8;X 8B r0 H8", 0}, \
+    {ICODE, "r r mf", "Y 33 h8 H8; Y 0F 2E r1 m2; Y " SET_OPCODE " H8;X 8B r0 H8", 0},
 
 #define DCMP(ICODE, SET_OPCODE)                                                    \
-  /*xor %eax,%eax;ucomisd r1,r2;setx az; mov %rax,r0:  */                          \
-  {ICODE, "r r r", "33 h0 H0; 66 Y 0F 2E r1 R2; " SET_OPCODE " H0;X 8B r0 H0", 0}, \
-    {ICODE, "r r md", "33 h0 H0; 66 Y 0F 2E r1 m2; " SET_OPCODE " H0;X 8B r0 H0", 0},
+  /*xor %r8d,%r8d;ucomisd r1,r2;setx az; mov %r8,r0:  */                          \
+  {ICODE, "r r r", "Y 33 h8 H8; 66 Y 0F 2E r1 R2; Y " SET_OPCODE " H8;X 8B r0 H8", 0}, \
+    {ICODE, "r r md", "Y 33 h8 H8; 66 Y 0F 2E r1 m2; Y " SET_OPCODE " H8;X 8B r0 H8", 0},
 
 #define LDCMP(ICODE, SET_OPCODE)                                                                   \
-  /*fld m2;fld m1;xor %eax,%eax;fcomip st,st(1);fstp %st;setx az; mov %rax,r0:  */                 \
-  {ICODE, "r mld mld", "DB /5 m2; DB /5 m1; 33 h0 H0; DF F1; DD D8; " SET_OPCODE " H0;X 8B r0 H0", \
+  /*fld m2;fld m1;xor %r8d,%r8d;fcomip st,st(1);fstp %st;setx az; mov %r8,r0:  */                 \
+  {ICODE, "r mld mld", "DB /5 m2; DB /5 m1; Y 33 h8 H8; DF F1; DD D8; Y " SET_OPCODE " H8;X 8B r0 H8", \
    0},
 
 #define BRS0(ICODE, SUFF, PREF, SHORT_JMP_OPCODE)                                             \
@@ -1610,6 +1773,154 @@ static struct pattern patterns[] = {
   {MIR_DMOV, "r md", "F2 Y 0F 10 r0 m1", 0}, /* movsd r0,m64 */
   {MIR_DMOV, "md r", "F2 Y 0F 11 r1 m0", 0}, /* movsd m64,r0 */
 
+  {MIR_VMOV, "r r", "66 Y 0F 6F r0 R1", 0},  /* movdqa r0,r1 */
+  {MIR_VMOV, "r mv", "F3 Y 0F 6F r0 m1", 0}, /* movdqu r0,m128 */
+  {MIR_VMOV, "mv r", "F3 Y 0F 7F r1 m0", 0}, /* movdqu m128,r1 */
+  {MIR_VZERO, "r", "66 Y 0F EF r0 R0", 0},   /* pxor r0,r0 */
+  /* A destructive SSE form: the vector result in its first input's register. */
+  {MIR_VDUP32, "r r", "@v128", 0},
+  {MIR_VAND, "r 0 r", "@v128", 0},
+  {MIR_VOR, "r 0 r", "@v128", 0},
+  {MIR_VXOR, "r 0 r", "@v128", 0},
+  {MIR_VANDN, "r 0 r", "@v128", 0},
+  {MIR_VADD32, "r 0 r", "@v128", 0},
+  {MIR_VSUB32, "r 0 r", "@v128", 0},
+  {MIR_VSHL32I, "r 0 X", "@v128", 0},
+  {MIR_VUSHR32I, "r 0 X", "@v128", 0},
+  {MIR_VCMEQ32, "r 0 r", "@v128", 0},
+  {MIR_VCMHI32, "r 0 r", "@v128", 0},
+  {MIR_VUMINV32, "r r", "@v128", 0},
+  {MIR_VFADD32, "r 0 r", "@v128", 0},
+  {MIR_VFSUB32, "r 0 r", "@v128", 0},
+  {MIR_VFMUL32, "r 0 r", "@v128", 0},
+  {MIR_VFDIV32, "r 0 r", "@v128", 0},
+  {MIR_VFSQRT32, "r r", "@v128", 0},
+  {MIR_VFADD32S, "r 0 r", "@v128", 0},
+  {MIR_VFSUB32S, "r 0 r", "@v128", 0},
+  {MIR_VFMUL32S, "r 0 r", "@v128", 0},
+  {MIR_VFDIV32S, "r 0 r", "@v128", 0},
+  {MIR_VFSQRT32S, "r 0 r", "@v128", 0},
+  {MIR_VFCMEQ32, "r 0 r", "@v128", 0},
+  {MIR_VFCMGT32, "r 0 r", "@v128", 0},
+  {MIR_VFCMGE32, "r 0 r", "@v128", 0},
+  {MIR_VSCVTF32, "r r", "@v128", 0},
+  {MIR_VFRINTX32, "r r", "@v128", 0},
+  {MIR_VFRINTZ32, "r r", "@v128", 0},
+  {MIR_VFCVTZS32, "r r", "@v128", 0},
+  {MIR_VZIP1_32, "r 0 r", "@v128", 0},
+  {MIR_VZIP2_32, "r 0 r", "@v128", 0},
+  {MIR_VSHUF32, "r 0 r X", "@v128", 0},
+  {MIR_VINSLO64, "r 0 r", "@v128", 0},
+  {MIR_VINSHI64, "r 0 r", "@v128", 0},
+  {MIR_VEXTLO64, "r r", "@v128", 0},
+  {MIR_VEXTHI64, "r r", "@v128", 0},
+  {MIR_VINSLOD, "r 0 r", "@v128", 0},
+  {MIR_VEXTLOD, "r r", "@v128", 0},
+  {MIR_VINS32, "r 0 r X", "@v128", 0},
+  {MIR_VEXT32, "r r X", "@v128", 0},
+  {MIR_VSIGNMASK32, "r r", "@v128", 0},
+  {MIR_VSSHR32I, "r 0 X", "@v128", 0},
+  {MIR_VCMGT32, "r 0 r", "@v128", 0},
+  {MIR_VSMULL32LO, "r r r", "@v128", 0},
+  {MIR_VSMULL32HI, "r r r", "@v128", 0},
+  {MIR_VADD64, "r 0 r", "@v128", 0},
+  {MIR_VSUB64, "r 0 r", "@v128", 0},
+  {MIR_VCMGT64, "r 0 r", "@v128", 0},
+  {MIR_VSHL64I, "r 0 X", "@v128", 0},
+  {MIR_VUSHR64I, "r 0 X", "@v128", 0},
+  {MIR_VSSHR64I, "r 0 X", "@v128", 0},
+  {MIR_FPCTL, "r", "@v128", 0},
+
+#define MMX_DOP(ICODE, OPCODE) {ICODE, "r 0 r", "66 Y 0F " OPCODE " r0 R2", 0}
+  MMX_DOP (MIR_MMX_PADDUSW, "DD"),
+  MMX_DOP (MIR_MMX_PADDW, "FD"),
+  MMX_DOP (MIR_MMX_PADDD, "FE"),
+  MMX_DOP (MIR_MMX_PMULHW, "E5"),
+  MMX_DOP (MIR_MMX_PMADDWD, "F5"),
+  MMX_DOP (MIR_MMX_PUNPCKLWD, "61"),
+  MMX_DOP (MIR_MMX_PUNPCKLDQ, "62"),
+  MMX_DOP (MIR_MMX_PAND, "DB"),
+  MMX_DOP (MIR_MMX_PADDSSW, "ED"),
+  /* SSE2 packs four/eight lanes from each 128-bit source, not the MMX half-width banks. */
+  {MIR_MMX_PACKSSDW, "r 0 r", "Y 0F 16 r0 R2; 66 Y 0F 6B r0 R0", 0},
+  MMX_DOP (MIR_MMX_PUNPCKLBW, "60"),
+  {MIR_MMX_PUNPCKHBW, "r 0 r", "66 Y 0F 60 r0 R2; 66 Y 0F 73 /3 R0 v08", 0},
+  {MIR_MMX_PUNPCKHWD, "r 0 r", "66 Y 0F 61 r0 R2; 66 Y 0F 73 /3 R0 v08", 0},
+  {MIR_MMX_PUNPCKHDQ, "r 0 r", "66 Y 0F 62 r0 R2; 66 Y 0F 73 /3 R0 v08", 0},
+  /* SSE2 packs four/eight lanes from each 128-bit source, not the MMX half-width banks. */
+  {MIR_MMX_PACKSSWB, "r 0 r", "Y 0F 16 r0 R2; 66 Y 0F 63 r0 R0", 0},
+  /* SSE2 packs four/eight lanes from each 128-bit source, not the MMX half-width banks. */
+  {MIR_MMX_PACKUSWB, "r 0 r", "Y 0F 16 r0 R2; 66 Y 0F 67 r0 R0", 0},
+  MMX_DOP (MIR_MMX_PCMPGTB, "64"),
+  MMX_DOP (MIR_MMX_PCMPGTW, "65"),
+  MMX_DOP (MIR_MMX_PCMPGTD, "66"),
+  MMX_DOP (MIR_MMX_PCMPEQB, "74"),
+  MMX_DOP (MIR_MMX_PCMPEQW, "75"),
+  MMX_DOP (MIR_MMX_PCMPEQD, "76"),
+  MMX_DOP (MIR_MMX_PMULLW, "D5"),
+  MMX_DOP (MIR_MMX_PSUBUSB, "D8"),
+  MMX_DOP (MIR_MMX_PSUBUSW, "D9"),
+  MMX_DOP (MIR_MMX_PADDUSB, "DC"),
+  MMX_DOP (MIR_MMX_PANDN, "DF"),
+  MMX_DOP (MIR_MMX_POR, "EB"),
+  MMX_DOP (MIR_MMX_PXOR, "EF"),
+  MMX_DOP (MIR_MMX_PSUBSB, "E8"),
+  MMX_DOP (MIR_MMX_PSUBSW, "E9"),
+  MMX_DOP (MIR_MMX_PADDSB, "EC"),
+  MMX_DOP (MIR_MMX_PSUBB, "F8"),
+  MMX_DOP (MIR_MMX_PSUBW, "F9"),
+  MMX_DOP (MIR_MMX_PSUBD, "FA"),
+  MMX_DOP (MIR_MMX_PADDB, "FC"),
+  {MIR_F32X4ADD, "X X X X X X X X", "@packed-f32"},
+  {MIR_F32X4MUL, "X X X X X X X X", "@packed-f32"},
+  {MIR_F32X4SUB, "X X X X X X X X", "@packed-f32"},
+  {MIR_F32X4DIV, "X X X X X X X X", "@packed-f32"},
+  {MIR_F32X4SQRT, "X X X X X X", "@packed-f32"},
+  {MIR_F32X4RCP, "X X X X X X", "@packed-f32"},
+  {MIR_F32X4RSQRT, "X X X X X X", "@packed-f32"},
+  {MIR_I32X2TOF32, "X X X X", "@packed-f32"},
+  {MIR_SFENCE, "", "0F AE F8"},
+  {MIR_F32ADD, "X X X X", "@packed-f32"},
+  {MIR_F32SUB, "X X X X", "@packed-f32"},
+  {MIR_F32MUL, "X X X X", "@packed-f32"},
+  {MIR_F32DIV, "X X X X", "@packed-f32"},
+  {MIR_F32SQRT, "X X X X", "@packed-f32"},
+  {MIR_I32TOF32, "X X X X", "@packed-f32"},
+  {MIR_F32TOI32, "X X X X", "@packed-f32"},
+  {MIR_F32TOI32Z, "X X X X", "@packed-f32"},
+
+  MMX_DOP (MIR_MMX_PMINUB, "DA"),
+  MMX_DOP (MIR_MMX_PMAXUB, "DE"),
+  MMX_DOP (MIR_MMX_PAVGB, "E0"),
+  MMX_DOP (MIR_MMX_PAVGW, "E3"),
+  MMX_DOP (MIR_MMX_PMULHUW, "E4"),
+  MMX_DOP (MIR_MMX_PMINSW, "EA"),
+  MMX_DOP (MIR_MMX_PMAXSW, "EE"),
+  MMX_DOP (MIR_MMX_PSADBW, "F6"),
+#undef MMX_DOP
+#define MMX_SHIFT(ICODE, OPCODE, SUB) \
+  {ICODE, "r 0 i0", "66 Y 0F " OPCODE " /" SUB " R0 i2", 0}, \
+  {ICODE, "r 0 r", "@mmx-shift", 0}
+  MMX_SHIFT (MIR_MMX_PSRLW, "71", "2"),
+  MMX_SHIFT (MIR_MMX_PSRAW, "71", "4"),
+  MMX_SHIFT (MIR_MMX_PSLLW, "71", "6"),
+  MMX_SHIFT (MIR_MMX_PSRLD, "72", "2"),
+  MMX_SHIFT (MIR_MMX_PSRAD, "72", "4"),
+  MMX_SHIFT (MIR_MMX_PSLLD, "72", "6"),
+  MMX_SHIFT (MIR_MMX_PSRLQ, "73", "2"),
+  MMX_SHIFT (MIR_MMX_PSLLQ, "73", "6"),
+#undef MMX_SHIFT
+#define MMX_VSHIFT(ICODE, OPCODE) {ICODE, "r 0 r", "66 Y 0F " OPCODE " r0 R2", 0}
+  MMX_VSHIFT (MIR_MMX_VPSRLW, "D1"),
+  MMX_VSHIFT (MIR_MMX_VPSRAW, "E1"),
+  MMX_VSHIFT (MIR_MMX_VPSLLW, "F1"),
+  MMX_VSHIFT (MIR_MMX_VPSRLD, "D2"),
+  MMX_VSHIFT (MIR_MMX_VPSRAD, "E2"),
+  MMX_VSHIFT (MIR_MMX_VPSLLD, "F2"),
+  MMX_VSHIFT (MIR_MMX_VPSRLQ, "D3"),
+  MMX_VSHIFT (MIR_MMX_VPSLLQ, "F3"),
+#undef MMX_VSHIFT
+
   {MIR_LDMOV, "mld h32", "DB /7 m0", 0},        /*only for ret and calls in given order: fstp m0 */
   {MIR_LDMOV, "h32 mld", "DB /5 m1", 0},        /*only for ret and calls in given order: fld m1 */
   {MIR_LDMOV, "mld h33", "D9 C9; DB /7 m0", 0}, /*only for ret and calls: fxch;fstp m0 */
@@ -1619,9 +1930,9 @@ static struct pattern patterns[] = {
 #define STR(c) #c
 #define STR_VAL(c) STR (c)
 
-  {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " r r", "66 Y 0F 6F r1 R2", 0},  /* movdqa r0,r1 */
-  {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " r md", "66 Y 0F 6F r1 m2", 0}, /* movdqa r0,m128 */
-  {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " md r", "66 Y 0F 7F r2 m1", 0}, /* movdqa m128,r0 */
+  {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " r r", "F3 Y 0F 6F r1 R2", 0},  /* movdqu r0,r1 */
+  {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " r md", "F3 Y 0F 6F r1 m2", 0}, /* movdqu r0,m128 */
+  {MIR_UNSPEC, "c" STR_VAL (MOVDQA_CODE) " md r", "F3 Y 0F 7F r2 m1", 0}, /* movdqu m128,r0 */
 
   {MIR_EXT8, "r r", "X 0F BE r0 R1", 0},    /* movsx r0,r1 */
   {MIR_EXT8, "r m0", "X 0F BE r0 m1", 0},   /* movsx r0,m1 */
@@ -1655,6 +1966,12 @@ static struct pattern patterns[] = {
   {MIR_F2I, "r mf", "F3 X 0F 2C r0 m1", 0}, /* cvttss2si r0,m1 */
   {MIR_D2I, "r r", "F2 X 0F 2C r0 R1", 0},  /* cvttsd2si r0,r1 */
   {MIR_D2I, "r md", "F2 X 0F 2C r0 m1", 0}, /* cvttsd2si r0,m1 */
+
+  /* 0F 6E puts the xmm in ModRM.reg / the GPR in rm; 0F 7E the same. */
+  {MIR_I2FB, "r r", "66 Y 0F 6E r0 R1", 0}, /* movd xmm0,r1 */
+  {MIR_I2DB, "r r", "66 X 0F 6E r0 R1", 0}, /* movq xmm0,r1 */
+  {MIR_F2IB, "r r", "66 Y 0F 7E r1 R0", 0}, /* movd r0,xmm1 (zero-extends) */
+  {MIR_D2IB, "r r", "66 X 0F 7E r1 R0", 0}, /* movq r0,xmm1 */
 
   {MIR_F2D, "r 0", "F3 Y 0F 5A r0 R1", 0},                    /* cvtss2sd r0,r0 */
   {MIR_F2D, "r r", "66 Y 0F EF r0 R0; F3 Y 0F 5A r0 R1", 0},  /* pxor r0,r0; cvtss2sd r0,r1 */
@@ -1690,6 +2007,8 @@ static struct pattern patterns[] = {
   {MIR_FNEG, "r 0", "Y 0F 57 r0 c0000000080000000", 0},    /* xorps r0,80000000 */
   {MIR_DNEG, "r 0", "66 Y 0F 57 r0 c8000000000000000", 0}, /* xorpd r0,0x8000000000000000 */
   {MIR_LDNEG, "mld mld", "DB /5 m1; D9 E0; DB /7 m0", 0},  /* fld m1; fchs; fstp m0 */
+  {MIR_FSQRT, "r r", "F3 Y 0F 51 r0 R1", 0},                /* sqrtss r0,r1 */
+  {MIR_DSQRT, "r r", "F2 Y 0F 51 r0 R1", 0},                /* sqrtsd r0,r1 */
 
   IOP (MIR_ADD, "03", "01", "83 /0", "81 /0") /* x86_64 int additions */
 
@@ -1877,12 +2196,19 @@ static void target_get_early_clobbered_hard_regs (MIR_insn_t insn, MIR_reg_t *hr
     *hr1 = DX_HARD_REG;
   } else if (code == MIR_FEQ || code == MIR_FNE || code == MIR_DEQ || code == MIR_DNE
              || code == MIR_LDEQ || code == MIR_LDNE) {
-    *hr1 = AX_HARD_REG;
-    *hr2 = DX_HARD_REG;
+    *hr1 = R8_HARD_REG;
+    *hr2 = R9_HARD_REG;
   } else if (code == MIR_FLT || code == MIR_FLE || code == MIR_FGT || code == MIR_FGE
              || code == MIR_DLT || code == MIR_DLE || code == MIR_DGT || code == MIR_DGE
              || code == MIR_LDLT || code == MIR_LDLE || code == MIR_LDGT || code == MIR_LDGE) {
-    *hr1 = AX_HARD_REG;
+    *hr1 = R8_HARD_REG;
+  } else if (code == MIR_VCMHI32 || code == MIR_VFCMGT32 || code == MIR_VFCMGE32
+             || code == MIR_VSSHR64I) {
+    *hr1 = V128_SCRATCH_HARD_REG1;
+  } else if (code == MIR_VUMINV32 || code == MIR_VFCVTZS32 || code == MIR_VSMULL32LO
+             || code == MIR_VSMULL32HI) {
+    *hr1 = V128_SCRATCH_HARD_REG1;
+    *hr2 = V128_SCRATCH_HARD_REG2;
   }
 }
 
@@ -2037,6 +2363,10 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
         break;
       case 'd':
         type = MIR_T_D;
+        type2 = MIR_T_BOUND;
+        break;
+      case 'v':
+        type = MIR_T_V128;
         type2 = MIR_T_BOUND;
         break;
       case 'l':
@@ -2343,6 +2673,9 @@ static int setup_imm_addr (struct gen_ctx *gen_ctx, uint64_t v, int *mod, int *r
 }
 
 static int get_max_insn_size (gen_ctx_t gen_ctx MIR_UNUSED, const char *replacement) {
+  if (strcmp (replacement, "@packed-f32") == 0) return 512;
+  if (strcmp (replacement, "@mmx-shift") == 0) return 32;
+  if (strcmp (replacement, "@v128") == 0) return 64;
   const char *p, *insn_str;
   int size = 0;
 
@@ -2384,14 +2717,16 @@ static int get_max_insn_size (gen_ctx_t gen_ctx MIR_UNUSED, const char *replacem
       case 'R':
       case 'S':
         ch = *++p;
-        gen_assert ('0' <= ch && ch <= '2');
+        gen_assert ('0' <= ch && ch <= '9');
         modrm_p = TRUE;
         break;
       case 'm':
         ch = *++p;
         modrm_p = TRUE;
         addr_p = TRUE;
-        if (ch == 't') { /* -16(%rsp) */
+        if (ch == 's') {
+          ++p; read_hex (&p); disp8_p = TRUE;
+        } else if (ch == 't') { /* -16(%rsp) */
           disp8_p = TRUE;
         } else if (ch == 'T') {
           disp8_p = TRUE;
@@ -2505,12 +2840,416 @@ static int get_max_insn_size (gen_ctx_t gen_ctx MIR_UNUSED, const char *replacem
   return size;
 }
 
+static void packed_f32_mem_code (gen_ctx_t gen_ctx, unsigned opcode, unsigned reg,
+                                 unsigned base, MIR_disp_t disp, int wide) {
+  gen_assert (reg < 16 && base < 16 && disp == (int32_t) disp);
+  unsigned rex = 0x40 | (wide ? 8 : 0) | ((reg >> 3) << 2) | (base >> 3);
+  if (rex != 0x40) put_byte (gen_ctx, rex);
+  if (opcode > 0xff) put_byte (gen_ctx, opcode >> 8);
+  put_byte (gen_ctx, opcode & 0xff);
+  int small = disp >= -128 && disp <= 127;
+  put_byte (gen_ctx, (small ? 0x40 : 0x80) | ((reg & 7) << 3) | (base & 7));
+  if ((base & 7) == 4) put_byte (gen_ctx, 0x24);
+  put_uint64 (gen_ctx, (uint64_t) disp, small ? 1 : 4);
+}
+
+static void packed_f32_spill (gen_ctx_t gen_ctx, MIR_op_t op, unsigned reg, int load) {
+  gen_assert (op.mode == MIR_OP_VAR_MEM && op.u.var_mem.index == MIR_NON_VAR);
+  gen_assert (op.u.var_mem.type == MIR_T_I64 || op.u.var_mem.type == MIR_T_U64);
+  unsigned base = op.u.var_mem.base;
+  gen_assert (base == FP_HARD_REG || base == SP_HARD_REG);
+  packed_f32_mem_code (gen_ctx, load ? 0x8b : 0x89, reg, base,
+                      op.u.var_mem.disp + (base == SP_HARD_REG ? 72 : 0), TRUE);
+}
+
+static void packed_f32_rr_code (gen_ctx_t gen_ctx, unsigned prefix, unsigned opcode,
+                               unsigned dst, unsigned src) {
+  if (prefix) put_byte (gen_ctx, prefix);
+  const unsigned rex = 0x40 | ((dst >> 3) << 2) | (src >> 3);
+  if (rex != 0x40) put_byte (gen_ctx, rex);
+  put_byte (gen_ctx, 0x0f); put_byte (gen_ctx, opcode);
+  put_byte (gen_ctx, 0xc0 | ((dst & 7) << 3) | (src & 7));
+}
+
+static void packed_f32_shift_code (gen_ctx_t gen_ctx, unsigned subop,
+                                  unsigned reg, unsigned amount) {
+  put_byte (gen_ctx, 0x66);
+  if (reg >= 8) put_byte (gen_ctx, 0x41);
+  put_byte (gen_ctx, 0x0f); put_byte (gen_ctx, 0x72);
+  put_byte (gen_ctx, 0xc0 | (subop << 3) | (reg & 7));
+  put_byte (gen_ctx, amount);
+}
+
+static void out_scalar_f32 (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  gen_assert (insn->nops == 4);
+  put_byte (gen_ctx, 0x9c);
+  const uint8_t reserve[] = {0x48, 0x8d, 0x64, 0x24, 0xc0};
+  for (size_t n = 0; n < sizeof reserve; ++n) put_byte (gen_ctx, reserve[n]);
+  for (unsigned n = 1; n < 4; ++n)
+    if (insn->ops[n].mode == MIR_OP_VAR)
+      packed_f32_mem_code (gen_ctx, 0x89, insn->ops[n].u.var, SP_HARD_REG, (n - 1) * 8, TRUE);
+  for (unsigned n = 1; n < 4; ++n) {
+    if (insn->ops[n].mode == MIR_OP_VAR) continue;
+    packed_f32_spill (gen_ctx, insn->ops[n], 10, TRUE);
+    packed_f32_mem_code (gen_ctx, 0x89, 10, SP_HARD_REG, (n - 1) * 8, TRUE);
+  }
+  packed_f32_mem_code (gen_ctx, 0x0fae, 3, SP_HARD_REG, 48, FALSE);
+  packed_f32_mem_code (gen_ctx, 0x8b, 10, SP_HARD_REG, 16, FALSE);
+  const uint8_t control[] = {0x41, 0x81, 0xe2, 0x00, 0x60, 0x00, 0x00,
+                             0x41, 0x81, 0xca, 0x80, 0x1f, 0x00, 0x00};
+  for (size_t n = 0; n < sizeof control; ++n) put_byte (gen_ctx, control[n]);
+  packed_f32_mem_code (gen_ctx, 0x89, 10, SP_HARD_REG, 16, FALSE);
+  packed_f32_mem_code (gen_ctx, 0x0fae, 2, SP_HARD_REG, 16, FALSE);
+  const unsigned tmp = TEMP_FLOAT_HARD_REG1 - XMM0_HARD_REG;
+  const int to_int = insn->code == MIR_F32TOI32 || insn->code == MIR_F32TOI32Z;
+  unsigned opcode;
+  switch (insn->code) {
+  case MIR_F32ADD: opcode = 0x58; break;
+  case MIR_F32SUB: opcode = 0x5c; break;
+  case MIR_F32MUL: opcode = 0x59; break;
+  case MIR_F32DIV: opcode = 0x5e; break;
+  case MIR_F32SQRT: opcode = 0x51; break;
+  case MIR_I32TOF32: opcode = 0x2a; break;
+  case MIR_F32TOI32: opcode = 0x2d; break;
+  case MIR_F32TOI32Z: opcode = 0x2c; break;
+  default: gen_assert (FALSE); opcode = 0; break;
+  }
+  if (insn->code <= MIR_F32DIV) {
+    put_byte (gen_ctx, 0xf3);
+    packed_f32_mem_code (gen_ctx, 0x0f10, tmp, SP_HARD_REG, 0, FALSE);
+  }
+  put_byte (gen_ctx, 0xf3);
+  packed_f32_mem_code (gen_ctx, 0x0f00 | opcode, to_int ? 10 : tmp,
+                      SP_HARD_REG, insn->code <= MIR_F32DIV ? 8 : 0, FALSE);
+  if (to_int) packed_f32_mem_code (gen_ctx, 0x89, 10, SP_HARD_REG, 0, FALSE);
+  else {
+    put_byte (gen_ctx, 0xf3);
+    packed_f32_mem_code (gen_ctx, 0x0f11, tmp, SP_HARD_REG, 0, FALSE);
+  }
+  packed_f32_mem_code (gen_ctx, 0x0fae, 3, SP_HARD_REG, 40, FALSE);
+  packed_f32_mem_code (gen_ctx, 0x0fae, 2, SP_HARD_REG, 48, FALSE);
+  packed_f32_mem_code (gen_ctx, 0x8b, 10, SP_HARD_REG, 40, FALSE);
+  const uint8_t mask[] = {0x41, 0x83, 0xe2, 0x3f};
+  for (size_t n = 0; n < sizeof mask; ++n) put_byte (gen_ctx, mask[n]);
+  packed_f32_mem_code (gen_ctx, 0x89, 10, SP_HARD_REG, 4, FALSE);
+  MIR_op_t out = insn->ops[0];
+  unsigned reg = out.mode == MIR_OP_VAR ? out.u.var : 10;
+  packed_f32_mem_code (gen_ctx, 0x8b, reg, SP_HARD_REG, 0, TRUE);
+  if (out.mode != MIR_OP_VAR) packed_f32_spill (gen_ctx, out, reg, FALSE);
+  const uint8_t release[] = {0x48, 0x8d, 0x64, 0x24, 0x40, 0x9d};
+  for (size_t n = 0; n < sizeof release; ++n) put_byte (gen_ctx, release[n]);
+}
+
+static void out_packed_f32 (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  const int convert = insn->code == MIR_I32X2TOF32;
+  const int reciprocal = insn->code == MIR_F32X4RCP || insn->code == MIR_F32X4RSQRT;
+  const int unary = convert || reciprocal || insn->code == MIR_F32X4SQRT;
+  const unsigned outputs = convert ? 2 : 3;
+  gen_assert (insn->nops == (convert ? 4 : unary ? 6 : 8));
+  put_byte (gen_ctx, 0x9c); /* pushfq */
+  const uint8_t reserve[] = {0x48, 0x8d, 0x64, 0x24, 0xc0}; /* lea rsp,[rsp-64] */
+  for (size_t n = 0; n < sizeof reserve; ++n) put_byte (gen_ctx, reserve[n]);
+  for (unsigned n = outputs; n < insn->nops; ++n) {
+    MIR_op_t op = insn->ops[n];
+    if (op.mode != MIR_OP_VAR) continue;
+    gen_assert (op.u.var < 16 && op.u.var != SP_HARD_REG);
+    packed_f32_mem_code (gen_ctx, 0x89, op.u.var, SP_HARD_REG, (n + 1 == insn->nops ? 4 : n - outputs) * 8, TRUE);
+  }
+  for (unsigned n = outputs; n < insn->nops; ++n) {
+    if (insn->ops[n].mode == MIR_OP_VAR) continue;
+    packed_f32_spill (gen_ctx, insn->ops[n], 10, TRUE);
+    packed_f32_mem_code (gen_ctx, 0x89, 10, SP_HARD_REG, (n + 1 == insn->nops ? 4 : n - outputs) * 8, TRUE);
+  }
+  packed_f32_mem_code (gen_ctx, 0x0fae, 3, SP_HARD_REG, 48, FALSE); /* stmxcsr */
+  packed_f32_mem_code (gen_ctx, 0x8b, 10, SP_HARD_REG, 32, FALSE);
+  const uint8_t control[] = {0x41, 0x81, 0xe2, 0x00, 0x60, 0x00, 0x00, /* and r10d,6000 */
+                             0x41, 0x81, 0xca, 0x80, 0x1f, 0x00, 0x00}; /* or r10d,1f80 */
+  for (size_t n = 0; n < sizeof control; ++n) put_byte (gen_ctx, control[n]);
+  packed_f32_mem_code (gen_ctx, 0x89, 10, SP_HARD_REG, 32, FALSE);
+  packed_f32_mem_code (gen_ctx, 0x0fae, 2, SP_HARD_REG, 32, FALSE); /* ldmxcsr */
+  unsigned a = TEMP_FLOAT_HARD_REG1 - XMM0_HARD_REG;
+  unsigned b = TEMP_FLOAT_HARD_REG2 - XMM0_HARD_REG;
+  if (convert) {
+    /* MOVQ clears the unused upper lanes, so CVTDQ2PS raises no extra flags. */
+    put_byte (gen_ctx, 0xf3);
+    packed_f32_mem_code (gen_ctx, 0x0f7e, a, SP_HARD_REG, 0, FALSE);
+  } else packed_f32_mem_code (gen_ctx, 0x0f10, a, SP_HARD_REG, 0, FALSE);
+  if (reciprocal && curr_func_item->u.func->x86_native_reciprocal_p) {
+    packed_f32_rr_code (gen_ctx, 0, insn->code == MIR_F32X4RSQRT ? 0x52 : 0x53, a, a);
+  } else if (reciprocal) {
+    if (insn->code == MIR_F32X4RSQRT) packed_f32_rr_code (gen_ctx, 0, 0x51, a, a);
+    packed_f32_rr_code (gen_ctx, 0x66, 0x76, b, b); /* pcmpeqd b,b */
+    packed_f32_shift_code (gen_ctx, 2, b, 25);     /* psrld b,25 */
+    packed_f32_shift_code (gen_ctx, 6, b, 23);     /* pslld b,23: 0x3f800000 */
+    packed_f32_rr_code (gen_ctx, 0, 0x5e, b, a);  /* divps b,a */
+    a = b;
+  } else {
+    if (unary) b = a;
+    else packed_f32_mem_code (gen_ctx, 0x0f10, b, SP_HARD_REG, 16, FALSE);
+    unsigned arithmetic;
+    switch (insn->code) {
+    case MIR_F32X4ADD: arithmetic = 0x58; break;
+    case MIR_F32X4MUL: arithmetic = 0x59; break;
+    case MIR_F32X4SUB: arithmetic = 0x5c; break;
+    case MIR_F32X4DIV: arithmetic = 0x5e; break;
+    case MIR_F32X4SQRT: arithmetic = 0x51; break;
+    case MIR_I32X2TOF32: arithmetic = 0x5b; break; /* cvtdq2ps */
+    default: gen_assert (FALSE); arithmetic = 0; break;
+    }
+    packed_f32_rr_code (gen_ctx, 0, arithmetic, a, b);
+  }
+  packed_f32_mem_code (gen_ctx, 0x0f11, a, SP_HARD_REG, 0, FALSE);
+  packed_f32_mem_code (gen_ctx, 0x0fae, 3, SP_HARD_REG, 40, FALSE);
+  packed_f32_mem_code (gen_ctx, 0x0fae, 2, SP_HARD_REG, 48, FALSE);
+  packed_f32_mem_code (gen_ctx, 0x8b, 10, SP_HARD_REG, 40, FALSE);
+  put_byte (gen_ctx, 0x41); put_byte (gen_ctx, 0x83); put_byte (gen_ctx, 0xe2);
+  put_byte (gen_ctx, 0x3f); /* and r10d,3f */
+  packed_f32_mem_code (gen_ctx, 0x89, 10, SP_HARD_REG, 40, TRUE);
+  for (unsigned n = 0; n < outputs; ++n) {
+    MIR_op_t op = insn->ops[n];
+    unsigned reg = op.mode == MIR_OP_VAR ? op.u.var : 10;
+    gen_assert (op.mode != MIR_OP_VAR || (reg < 16 && reg != 10 && reg != 11
+                                        && reg != SP_HARD_REG && reg != FP_HARD_REG));
+    packed_f32_mem_code (gen_ctx, 0x8b, reg, SP_HARD_REG, n + 1 == outputs ? 40 : n * 8, TRUE);
+    if (op.mode != MIR_OP_VAR) packed_f32_spill (gen_ctx, op, reg, FALSE);
+  }
+  const uint8_t release[] = {0x48, 0x8d, 0x64, 0x24, 0x40, 0x9d}; /* lea rsp,[rsp+64]; popfq */
+  for (size_t n = 0; n < sizeof release; ++n) put_byte (gen_ctx, release[n]);
+}
+
+/* One SSE instruction with a register ModRM: [prefix] [REX] opcode (0F xx, 0F 38 xx or 0F 3A xx)
+   modrm [imm8]. */
+static void v128_rr (gen_ctx_t gen_ctx, unsigned prefix, unsigned opcode, int w, unsigned reg,
+                     unsigned rm, int imm8) {
+  gen_assert (reg < 16 && rm < 16);
+  if (prefix != 0) put_byte (gen_ctx, prefix);
+  unsigned rex = 0x40 | (w ? 8 : 0) | ((reg >> 3) << 2) | (rm >> 3);
+  if (rex != 0x40) put_byte (gen_ctx, rex);
+  if (opcode > 0xffff) put_byte (gen_ctx, opcode >> 16);
+  put_byte (gen_ctx, (opcode >> 8) & 0xff);
+  put_byte (gen_ctx, opcode & 0xff);
+  put_byte (gen_ctx, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+  if (imm8 >= 0) put_byte (gen_ctx, imm8);
+}
+
+static unsigned v128_xmm (MIR_op_t op) {
+  gen_assert (op.mode == MIR_OP_VAR && op.u.var >= XMM0_HARD_REG && op.u.var <= XMM15_HARD_REG);
+  return op.u.var - XMM0_HARD_REG;
+}
+
+static unsigned v128_gpr (MIR_op_t op) {
+  gen_assert (op.mode == MIR_OP_VAR && op.u.var <= R15_HARD_REG);
+  return op.u.var;
+}
+
+static unsigned v128_imm (MIR_op_t op, unsigned mask) {
+  gen_assert (op.mode == MIR_OP_INT || op.mode == MIR_OP_UINT);
+  return (unsigned) op.u.u & mask;
+}
+
+static void out_v128 (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  const MIR_op_t *ops = insn->ops;
+  const unsigned s1 = V128_SCRATCH_HARD_REG1 - XMM0_HARD_REG;
+  const unsigned s2 = V128_SCRATCH_HARD_REG2 - XMM0_HARD_REG;
+  unsigned d, b, n;
+  gen_assert (!gen_ctx->x86_guest_xmm);
+  switch (insn->code) {
+  case MIR_FPCTL: { /* lea rsp,[rsp-16]; stmxcsr [rsp]; mov r32,[rsp]; lea rsp,[rsp+16] */
+    const unsigned g = v128_gpr (ops[0]);
+    static const uint8_t reserve[] = {0x48, 0x8d, 0x64, 0x24, 0xf0, 0x0f, 0xae, 0x1c, 0x24};
+    static const uint8_t release[] = {0x48, 0x8d, 0x64, 0x24, 0x10};
+    for (size_t k = 0; k < sizeof reserve; k++) put_byte (gen_ctx, reserve[k]);
+    if (g >= 8) put_byte (gen_ctx, 0x44);
+    put_byte (gen_ctx, 0x8b);
+    put_byte (gen_ctx, 0x04 | ((g & 7) << 3));
+    put_byte (gen_ctx, 0x24);
+    for (size_t k = 0; k < sizeof release; k++) put_byte (gen_ctx, release[k]);
+    return;
+  }
+  case MIR_VDUP32:
+    d = v128_xmm (ops[0]);
+    v128_rr (gen_ctx, 0x66, 0x0f6e, FALSE, d, v128_gpr (ops[1]), -1); /* movd d,r32 */
+    v128_rr (gen_ctx, 0x66, 0x0f70, FALSE, d, d, 0);                  /* pshufd d,d,0 */
+    return;
+  case MIR_VUMINV32: {
+    const unsigned a = v128_xmm (ops[1]);
+    v128_rr (gen_ctx, 0x66, 0x0f70, FALSE, s1, a, 0x4e);    /* pshufd s1,a,{2,3,0,1} */
+    v128_rr (gen_ctx, 0x66, 0x0f383b, FALSE, s1, a, -1);    /* pminud s1,a */
+    v128_rr (gen_ctx, 0x66, 0x0f70, FALSE, s2, s1, 0xb1);   /* pshufd s2,s1,{1,0,3,2} */
+    v128_rr (gen_ctx, 0x66, 0x0f383b, FALSE, s1, s2, -1);   /* pminud s1,s2 */
+    v128_rr (gen_ctx, 0x66, 0x0f7e, FALSE, s1, v128_gpr (ops[0]), -1); /* movd r32,s1 */
+    return;
+  }
+  case MIR_VFSQRT32: v128_rr (gen_ctx, 0, 0x0f51, FALSE, v128_xmm (ops[0]), v128_xmm (ops[1]), -1); return;
+  case MIR_VSCVTF32: v128_rr (gen_ctx, 0, 0x0f5b, FALSE, v128_xmm (ops[0]), v128_xmm (ops[1]), -1); return;
+  case MIR_VFRINTX32: /* roundps: the MXCSR rounding, inexact raised */
+    v128_rr (gen_ctx, 0x66, 0x0f3a08, FALSE, v128_xmm (ops[0]), v128_xmm (ops[1]), 0x4);
+    return;
+  case MIR_VFRINTZ32: /* roundps: toward zero, inexact suppressed */
+    v128_rr (gen_ctx, 0x66, 0x0f3a08, FALSE, v128_xmm (ops[0]), v128_xmm (ops[1]), 0xb);
+    return;
+  case MIR_VFCVTZS32: { /* cvttps2dq, saturated: 2^31 and up -> INT32_MAX, NaN -> 0 */
+    const unsigned a = v128_xmm (ops[1]), x = (d = v128_xmm (ops[0])) == s1 ? s2 : s1;
+    gen_assert (TEMP_INT_HARD_REG1 == R10_HARD_REG);
+    put_byte (gen_ctx, 0x41); put_byte (gen_ctx, 0xba);               /* mov r10d,0x4f000000 */
+    put_uint64 (gen_ctx, 0x4f000000, 4);
+    v128_rr (gen_ctx, 0x66, 0x0f6e, FALSE, x, R10_HARD_REG, -1);    /* movd x,r10d */
+    v128_rr (gen_ctx, 0x66, 0x0f70, FALSE, x, x, 0);                /* pshufd x,x,0 */
+    v128_rr (gen_ctx, 0, 0x0fc2, FALSE, x, a, 2);                   /* cmpleps x,a */
+    if (d != a) {
+      v128_rr (gen_ctx, 0xf3, 0x0f5b, FALSE, d, a, -1);             /* cvttps2dq d,a */
+      v128_rr (gen_ctx, 0x66, 0x0fef, FALSE, d, x, -1);             /* pxor d,x */
+      v128_rr (gen_ctx, 0, 0x0f28, FALSE, x, a, -1);                /* movaps x,a */
+    } else {
+      const unsigned y = x == s1 ? s2 : s1;
+      v128_rr (gen_ctx, 0, 0x0f28, FALSE, y, a, -1);                /* movaps y,a */
+      v128_rr (gen_ctx, 0xf3, 0x0f5b, FALSE, d, a, -1);             /* cvttps2dq d,a */
+      v128_rr (gen_ctx, 0x66, 0x0fef, FALSE, d, x, -1);             /* pxor d,x */
+      v128_rr (gen_ctx, 0, 0x0f28, FALSE, x, y, -1);                /* movaps x,y */
+    }
+    v128_rr (gen_ctx, 0, 0x0fc2, FALSE, x, x, 7);                   /* cmpordps x,x */
+    v128_rr (gen_ctx, 0x66, 0x0fdb, FALSE, d, x, -1);               /* pand d,x */
+    return;
+  }
+  case MIR_VEXTLO64: /* movq r64,x */
+    v128_rr (gen_ctx, 0x66, 0x0f7e, TRUE, v128_xmm (ops[1]), v128_gpr (ops[0]), -1);
+    return;
+  case MIR_VEXTHI64: /* pextrq r64,x,1 */
+    v128_rr (gen_ctx, 0x66, 0x0f3a16, TRUE, v128_xmm (ops[1]), v128_gpr (ops[0]), 1);
+    return;
+  case MIR_VEXTLOD: /* movq d,x (the upper half zeroed) */
+    v128_rr (gen_ctx, 0xf3, 0x0f7e, FALSE, v128_xmm (ops[0]), v128_xmm (ops[1]), -1);
+    return;
+  case MIR_VEXT32: /* pextrd r32,x,lane */
+    v128_rr (gen_ctx, 0x66, 0x0f3a16, FALSE, v128_xmm (ops[1]), v128_gpr (ops[0]),
+             (int) v128_imm (ops[2], 3));
+    return;
+  case MIR_VSIGNMASK32: /* movmskps r32,x */
+    v128_rr (gen_ctx, 0, 0x0f50, FALSE, v128_gpr (ops[0]), v128_xmm (ops[1]), -1);
+    return;
+  case MIR_VSMULL32LO:
+  case MIR_VSMULL32HI: { /* each input's two lanes to its lanes 0 and 2; pmuldq */
+    const int sel = insn->code == MIR_VSMULL32LO ? 0x50 : 0xfa;
+    const unsigned x = (d = v128_xmm (ops[0])) == s1 ? s2 : s1;
+    v128_rr (gen_ctx, 0x66, 0x0f70, FALSE, x, v128_xmm (ops[2]), sel);
+    v128_rr (gen_ctx, 0x66, 0x0f70, FALSE, d, v128_xmm (ops[1]), sel);
+    v128_rr (gen_ctx, 0x66, 0x0f3828, FALSE, d, x, -1);
+    return;
+  }
+  default: break;
+  }
+  gen_assert (MIR_op_eq_p (gen_ctx->ctx, ops[0], ops[1]));
+  d = v128_xmm (ops[0]);
+  unsigned prefix = 0x66, opcode = 0;
+  switch (insn->code) {
+  case MIR_VSHL32I: opcode = 0x0f72; b = 6; n = v128_imm (ops[2], 31); goto shift;
+  case MIR_VUSHR32I: opcode = 0x0f72; b = 2; n = v128_imm (ops[2], 31); goto shift;
+  case MIR_VSSHR32I: opcode = 0x0f72; b = 4; n = v128_imm (ops[2], 31); goto shift;
+  case MIR_VSHL64I: opcode = 0x0f73; b = 6; n = v128_imm (ops[2], 63); goto shift;
+  case MIR_VUSHR64I: opcode = 0x0f73; b = 2; n = v128_imm (ops[2], 63);
+  shift: /* b is the ModRM reg field: the shift's kind */
+    if (n != 0) v128_rr (gen_ctx, 0x66, opcode, FALSE, b, d, (int) n);
+    return;
+  case MIR_VSSHR64I: /* no psraq: ((x >>> n) ^ s) - s, s = 1 << (63 - n) */
+    n = v128_imm (ops[2], 63);
+    if (n == 0) return;
+    v128_rr (gen_ctx, 0x66, 0x0f76, FALSE, s1, s1, -1);     /* pcmpeqd s1,s1 */
+    v128_rr (gen_ctx, 0x66, 0x0f73, FALSE, 6, s1, 63);      /* psllq s1,63 */
+    v128_rr (gen_ctx, 0x66, 0x0f73, FALSE, 2, s1, (int) n); /* psrlq s1,n */
+    v128_rr (gen_ctx, 0x66, 0x0f73, FALSE, 2, d, (int) n);  /* psrlq d,n */
+    v128_rr (gen_ctx, 0x66, 0x0fef, FALSE, d, s1, -1);      /* pxor d,s1 */
+    v128_rr (gen_ctx, 0x66, 0x0ffb, FALSE, d, s1, -1);      /* psubq d,s1 */
+    return;
+  case MIR_VCMHI32: /* a >u b = ~(min (a, b) == a) */
+    b = v128_xmm (ops[2]);
+    v128_rr (gen_ctx, 0x66, 0x0f6f, FALSE, s1, b, -1);      /* movdqa s1,b */
+    v128_rr (gen_ctx, 0x66, 0x0f383b, FALSE, s1, d, -1);    /* pminud s1,a */
+    v128_rr (gen_ctx, 0x66, 0x0f76, FALSE, s1, d, -1);      /* pcmpeqd s1,a */
+    v128_rr (gen_ctx, 0x66, 0x0f76, FALSE, d, d, -1);       /* pcmpeqd d,d */
+    v128_rr (gen_ctx, 0x66, 0x0fef, FALSE, d, s1, -1);      /* pxor d,s1 */
+    return;
+  case MIR_VFCMGT32:
+  case MIR_VFCMGE32: /* a > b = b < a, a >= b = b <= a (false where unordered) */
+    v128_rr (gen_ctx, 0, 0x0f28, FALSE, s1, v128_xmm (ops[2]), -1);
+    v128_rr (gen_ctx, 0, 0x0fc2, FALSE, s1, d, insn->code == MIR_VFCMGT32 ? 1 : 2);
+    v128_rr (gen_ctx, 0, 0x0f28, FALSE, d, s1, -1);
+    return;
+  case MIR_VFCMEQ32: v128_rr (gen_ctx, 0, 0x0fc2, FALSE, d, v128_xmm (ops[2]), 0); return;
+  case MIR_VSHUF32: /* shufps */
+    v128_rr (gen_ctx, 0, 0x0fc6, FALSE, d, v128_xmm (ops[2]), (int) v128_imm (ops[3], 255));
+    return;
+  case MIR_VINSLO64:
+  case MIR_VINSHI64: /* pinsrq d,r64,half */
+    v128_rr (gen_ctx, 0x66, 0x0f3a22, TRUE, d, v128_gpr (ops[2]), insn->code == MIR_VINSHI64);
+    return;
+  case MIR_VINS32: /* pinsrd d,r32,lane */
+    v128_rr (gen_ctx, 0x66, 0x0f3a22, FALSE, d, v128_gpr (ops[2]), (int) v128_imm (ops[3], 3));
+    return;
+  case MIR_VINSLOD: v128_rr (gen_ctx, 0xf2, 0x0f10, FALSE, d, v128_xmm (ops[2]), -1); return; /* movsd */
+  case MIR_VAND: opcode = 0x0fdb; break;
+  case MIR_VOR: opcode = 0x0feb; break;
+  case MIR_VXOR: opcode = 0x0fef; break;
+  case MIR_VANDN: opcode = 0x0fdf; break; /* pandn: ~a & b */
+  case MIR_VADD32: opcode = 0x0ffe; break;
+  case MIR_VSUB32: opcode = 0x0ffa; break;
+  case MIR_VCMEQ32: opcode = 0x0f76; break;
+  case MIR_VCMGT32: opcode = 0x0f66; break;
+  case MIR_VADD64: opcode = 0x0fd4; break;
+  case MIR_VSUB64: opcode = 0x0ffb; break;
+  case MIR_VCMGT64: opcode = 0x0f3837; break;
+  case MIR_VZIP1_32: opcode = 0x0f62; break; /* punpckldq */
+  case MIR_VZIP2_32: opcode = 0x0f6a; break; /* punpckhdq */
+  case MIR_VFADD32: prefix = 0; opcode = 0x0f58; break;
+  case MIR_VFSUB32: prefix = 0; opcode = 0x0f5c; break;
+  case MIR_VFMUL32: prefix = 0; opcode = 0x0f59; break;
+  case MIR_VFDIV32: prefix = 0; opcode = 0x0f5e; break;
+  case MIR_VFADD32S: prefix = 0xf3; opcode = 0x0f58; break;
+  case MIR_VFSUB32S: prefix = 0xf3; opcode = 0x0f5c; break;
+  case MIR_VFMUL32S: prefix = 0xf3; opcode = 0x0f59; break;
+  case MIR_VFDIV32S: prefix = 0xf3; opcode = 0x0f5e; break;
+  case MIR_VFSQRT32S: prefix = 0xf3; opcode = 0x0f51; break; /* sqrtss: lanes 1-3 kept */
+  default: gen_assert (FALSE); return;
+  }
+  v128_rr (gen_ctx, prefix, opcode, FALSE, d, v128_xmm (ops[2]), -1);
+}
+
 static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacement,
                       void **jump_addrs) {
   MIR_context_t ctx = gen_ctx->ctx;
   const char *p, *insn_str;
   label_ref_t lr;
   int switch_table_addr_start_offset = -1;
+  if (target_stack_operand_insn_p (insn)) {
+    if (insn->code <= MIR_F32TOI32Z) out_scalar_f32 (gen_ctx, insn);
+    else out_packed_f32 (gen_ctx, insn);
+    return;
+  }
+  if (strcmp (replacement, "@v128") == 0) {
+    out_v128 (gen_ctx, insn);
+    return;
+  }
+  if (strcmp (replacement, "@mmx-shift") == 0) {
+    /* SSE2's register-count form requires an XMM qword. */
+    const MIR_reg_t scratch = insn->ops[0].u.var == TEMP_DOUBLE_HARD_REG1
+      ? TEMP_DOUBLE_HARD_REG2 : TEMP_DOUBLE_HARD_REG1;
+    const char *opcode = NULL;
+    switch (insn->code) {
+    case MIR_MMX_PSRLW: opcode = "D1"; break;
+    case MIR_MMX_PSRAW: opcode = "E1"; break;
+    case MIR_MMX_PSLLW: opcode = "F1"; break;
+    case MIR_MMX_PSRLD: opcode = "D2"; break;
+    case MIR_MMX_PSRAD: opcode = "E2"; break;
+    case MIR_MMX_PSLLD: opcode = "F2"; break;
+    case MIR_MMX_PSRLQ: opcode = "D3"; break;
+    case MIR_MMX_PSLLQ: opcode = "F3"; break;
+    default: gen_assert (FALSE); return;
+    }
+    char expanded[128];
+    snprintf (expanded, sizeof (expanded),
+      "66 Y 0F 6E h%X R2; 66 Y 0F %s r0 H%X", scratch, opcode, scratch);
+    out_insn (gen_ctx, insn, expanded, jump_addrs);
+    return;
+  }
 
   if (insn->code == MIR_ALLOCA
       && (insn->ops[1].mode == MIR_OP_INT || insn->ops[1].mode == MIR_OP_UINT))
@@ -2576,7 +3315,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
       case 'R':
       case 'S':
         ch = *++p;
-        gen_assert ('0' <= ch && ch <= '2');
+        gen_assert ('0' <= ch && ch <= '9' && (size_t) (ch - '0') < insn->nops);
         op_ref = &insn->ops[ch - '0'];
         gen_assert (op_ref->mode == MIR_OP_VAR);
         if (start_ch == 'r')
@@ -2591,7 +3330,13 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         break;
       case 'm':
         ch = *++p;
-        if (ch == 't') { /* -16(%rsp) */
+        if (ch == 's') {
+          ++p; v = read_hex (&p); gen_assert (v <= 127);
+          setup_rm (NULL, &rm, 4);
+          setup_index (NULL, &index, SP_HARD_REG);
+          setup_base (&rex_b, &base, SP_HARD_REG);
+          setup_mod (&mod, 1); disp8 = (uint8_t) v;
+        } else if (ch == 't') { /* -16(%rsp) */
           setup_rm (NULL, &rm, 4);
           setup_index (NULL, &index, SP_HARD_REG);
           setup_base (&rex_b, &base, SP_HARD_REG);
@@ -2752,12 +3497,14 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         ++p;
         v = read_hex (&p);
         gen_assert (v <= 31);
+        if (gen_ctx->x86_guest_xmm && v == XMM4_HARD_REG) v = XMM12_HARD_REG;
         setup_reg (&rex_r, &reg, (int) v);
         break;
       case 'H':
         ++p;
         v = read_hex (&p);
         gen_assert (v <= 31);
+        if (gen_ctx->x86_guest_xmm && v == XMM4_HARD_REG) v = XMM12_HARD_REG;
         setup_rm (&rex_b, &rm, (int) v);
         setup_mod (&mod, 3);
         break;
@@ -2864,6 +3611,11 @@ static int target_memory_ok_p (gen_ctx_t gen_ctx MIR_UNUSED, MIR_op_t *op_ref) {
 }
 
 static int target_insn_ok_p (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  if (target_stack_operand_insn_p (insn)) {
+    for (size_t n = 0; n < insn->nops; ++n)
+      if (insn->ops[n].mode != MIR_OP_VAR) return FALSE;
+    return TRUE;
+  }
   return find_insn_pattern (gen_ctx, insn, NULL) >= 0;
 }
 
@@ -2959,7 +3711,33 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
         if (padn != 0) VARR_PUSH_ARR (uint8_t, result_code, (uint8_t *) nop_pats[padn], padn);
       }
       set_label_disp (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
-    } else if (insn->code != MIR_USE) {
+    } else if (insn->code == MIR_USE) {
+      MIR_func_t func = curr_func_item->u.func;
+      if (func->machine_code_marker != NULL && insn->nops >= 2
+          && ((insn->ops[0].mode == MIR_OP_UINT
+               && (insn->ops[0].u.u == MIR_USE_PROFILE_MARKER
+                   || insn->ops[0].u.u == MIR_USE_CODE_MARKER))
+              || (insn->ops[0].mode == MIR_OP_INT
+                  && ((uint64_t) insn->ops[0].u.i == MIR_USE_PROFILE_MARKER
+                      || (uint64_t) insn->ops[0].u.i == MIR_USE_CODE_MARKER)))) {
+        uint64_t id;
+        if (insn->ops[1].mode == MIR_OP_UINT) id = insn->ops[1].u.u;
+        else if (insn->ops[1].mode == MIR_OP_INT) id = (uint64_t) insn->ops[1].u.i;
+        else continue;
+        func->machine_code_marker (func->machine_code_marker_data, id,
+                                   VARR_LENGTH (uint8_t, result_code), MIR_NON_VAR, insn);
+      }
+    } else {
+      MIR_func_t func = curr_func_item->u.func;
+      if (func->machine_code_marker != NULL)
+        for (size_t opn = 0; opn < insn->nops; ++opn)
+          if (insn->ops[opn].mode == MIR_OP_VAR_MEM
+              && insn->ops[opn].u.var_mem.code_marker != 0) {
+            func->machine_code_marker (func->machine_code_marker_data,
+                insn->ops[opn].u.var_mem.code_marker - 1,
+                VARR_LENGTH (uint8_t, result_code), insn->ops[opn].u.var_mem.base, NULL);
+            break;
+          }
       ind = VARR_GET (int, insn_pattern_indexes, n++);
       if (MIR_branch_code_p (insn->code)) /* possible replacement change */
         ind = find_insn_pattern (gen_ctx, insn, NULL);

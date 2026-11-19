@@ -233,7 +233,7 @@ void *_MIR_get_thunk (MIR_context_t ctx) {
   /* maximal size thunk -- see _MIR_redirect_thunk */
   int pat[4] = {TARGET_NOP, TARGET_NOP, TARGET_NOP, TARGET_NOP};
 
-  return _MIR_publish_code (ctx, (uint8_t *) pat, sizeof (pat));
+  return _MIR_publish_thunk (ctx, (uint8_t *) pat, sizeof (pat));
 }
 
 /* The far form clobbers x<temp_reg>: callers must pick a register that holds

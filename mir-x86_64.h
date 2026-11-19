@@ -36,12 +36,20 @@ static const MIR_reg_t TEMP_DOUBLE_HARD_REG1 = XMM4_HARD_REG, TEMP_DOUBLE_HARD_R
 #endif
 static const MIR_reg_t TEMP_LDOUBLE_HARD_REG1 = MIR_NON_VAR;
 static const MIR_reg_t TEMP_LDOUBLE_HARD_REG2 = MIR_NON_VAR;
+#ifndef _WIN32
+static const MIR_reg_t TEMP_V128_HARD_REG1 = XMM8_HARD_REG, TEMP_V128_HARD_REG2 = XMM9_HARD_REG;
+static const MIR_reg_t V128_SCRATCH_HARD_REG1 = XMM7_HARD_REG, V128_SCRATCH_HARD_REG2 = XMM6_HARD_REG;
+#else
+static const MIR_reg_t TEMP_V128_HARD_REG1 = XMM4_HARD_REG, TEMP_V128_HARD_REG2 = XMM5_HARD_REG;
+static const MIR_reg_t V128_SCRATCH_HARD_REG1 = XMM3_HARD_REG, V128_SCRATCH_HARD_REG2 = XMM2_HARD_REG;
+#endif
 
 static inline int target_hard_reg_type_ok_p (MIR_reg_t hard_reg, MIR_type_t type) {
   assert (hard_reg <= MAX_HARD_REG);
   /* For LD we need x87 stack regs and it is too complicated so no
      hard register allocation for LD: */
   if (type == MIR_T_LD) return FALSE;
+  if (type == MIR_T_V128) return hard_reg >= XMM0_HARD_REG && hard_reg <= XMM15_HARD_REG;
   return MIR_int_type_p (type) ? hard_reg < XMM0_HARD_REG : hard_reg >= XMM0_HARD_REG;
 }
 
@@ -55,5 +63,5 @@ static inline int target_fixed_hard_reg_p (MIR_reg_t hard_reg) {
 }
 
 static inline int target_locs_num (MIR_reg_t loc, MIR_type_t type) {
-  return loc > MAX_HARD_REG && type == MIR_T_LD ? 2 : 1;
+  return loc > MAX_HARD_REG && (type == MIR_T_LD || type == MIR_T_V128) ? 2 : 1;
 }

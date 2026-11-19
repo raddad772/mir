@@ -99,7 +99,15 @@ typedef enum {
   REP3 (INSN_EL, UI2F, UI2D, UI2LD), /* Unsigned integer to float or (long) double conversion */
   REP3 (INSN_EL, F2I, D2I, LD2I),    /* Float or (long) double to integer conversion */
   REP6 (INSN_EL, F2D, F2LD, D2F, D2LD, LD2F, LD2D), /* Float, (long) double conversions */
+  /* Bit-preserving reg-class moves (bitcasts): no value conversion, the raw bits move between an
+     integer register and a float/double register (x86-64 movd/movq, aarch64 fmov general<->fp).
+     F2IB/D2IB zero-extend into the 64-bit int result (matching movd/fmov-Wd semantics). */
+  REP4 (INSN_EL, I2FB, I2DB, F2IB, D2IB),
   REP5 (INSN_EL, NEG, NEGS, FNEG, DNEG, LDNEG),     /* Changing sign */
+  REP2 (INSN_EL, FSQRT, DSQRT),                     /* Square root */
+  /* Single-precision integral rounding with an explicit direction.  These are independent of
+     ambient FP control state, matching AArch64 FRINTN/M/P/Z. */
+  REP4 (INSN_EL, FROUNDN, FROUNDM, FROUNDP, FROUNDZ),
   REP4 (INSN_EL, ADDR, ADDR8, ADDR16, ADDR32), /* reg addr in natural mode or given integer mode */
   /* 3 operand insn: */
   REP5 (INSN_EL, ADD, ADDS, FADD, DADD, LDADD),              /* Addition */
@@ -109,6 +117,78 @@ typedef enum {
   REP4 (INSN_EL, MOD, MODS, UMOD, UMODS),                    /* Modulo */
   REP6 (INSN_EL, AND, ANDS, OR, ORS, XOR, XORS),             /* Logical */
   REP6 (INSN_EL, LSH, LSHS, RSH, RSHS, URSH, URSHS),         /* Right signed/unsigned shift */
+  /* Opaque 64-bit packed-integer values carried in MIR_T_D registers. */
+  REP8 (INSN_EL, MMX_PADDUSW, MMX_PADDW, MMX_PADDD, MMX_PMULHW,
+        MMX_PMADDWD, MMX_PUNPCKLWD, MMX_PUNPCKLDQ, MMX_PAND),
+  REP2 (INSN_EL, MMX_PADDSSW, MMX_PACKSSDW),
+  REP8 (INSN_EL, MMX_PUNPCKLBW, MMX_PUNPCKHBW, MMX_PUNPCKHWD,
+        MMX_PUNPCKHDQ, MMX_PACKSSWB, MMX_PACKUSWB, MMX_PCMPGTB, MMX_PCMPGTW),
+  REP8 (INSN_EL, MMX_PCMPGTD, MMX_PCMPEQB, MMX_PCMPEQW, MMX_PCMPEQD,
+        MMX_PMULLW, MMX_PSUBUSB, MMX_PSUBUSW, MMX_PADDUSB),
+  REP8 (INSN_EL, MMX_PANDN, MMX_POR, MMX_PXOR, MMX_PSUBSB,
+        MMX_PSUBSW, MMX_PADDSB, MMX_PSUBB, MMX_PSUBW),
+  REP2 (INSN_EL, MMX_PSUBD, MMX_PADDB),
+  /* Katmai's original SSE packed-integer additions, still using the 64-bit MMX bank. */
+  REP8 (INSN_EL, MMX_PMINUB, MMX_PMAXUB, MMX_PAVGB, MMX_PAVGW,
+        MMX_PMULHUW, MMX_PMINSW, MMX_PMAXSW, MMX_PSADBW),
+  REP8 (INSN_EL, MMX_PSRLW, MMX_PSRAW, MMX_PSLLW, MMX_PSRLD,
+        MMX_PSRAD, MMX_PSLLD, MMX_PSRLQ, MMX_PSLLQ),
+  /* Register-count forms.  The count is an opaque low-64-bit packed carrier. */
+  REP8 (INSN_EL, MMX_VPSRLW, MMX_VPSRAW, MMX_VPSLLW, MMX_VPSRLD,
+        MMX_VPSRAD, MMX_VPSLLD, MMX_VPSRLQ, MMX_VPSLLQ),
+  /* 32-bit arithmetic returning the sign-extended result and ARM-layout NZCV word together. */
+  REP2 (INSN_EL, ADD32NZCV, SUB32NZCV),
+  /* ADD/SUB32PSTATE produce the arithmetic result plus a semantic raw ARM NZCV token.  The GET
+     and SET operations consume the token. */
+  REP6 (INSN_EL, ADD8PSTATE, ADD16PSTATE, ADD32PSTATE,
+        SUB8PSTATE, SUB16PSTATE, SUB32PSTATE),
+  REP6 (INSN_EL, AND8PSTATE, AND16PSTATE, AND32PSTATE,
+        OR8PSTATE, OR16PSTATE, OR32PSTATE),
+  REP3 (INSN_EL, XOR8PSTATE, XOR16PSTATE, XOR32PSTATE),
+  /* x86 INC/DEC: the token of a 32-bit a+1 / a-1 whose carry is not the operation's but the
+     third operand's, bit 0 (C0) or bit 29, ARM's C position (C29): x86 leaves CF unchanged.
+     Outputs: the result, the token. Inputs: a, the carry carrier. */
+  REP4 (INSN_EL, INC32PSTATEC0, INC32PSTATEC29, DEC32PSTATEC0, DEC32PSTATEC29),
+  REP2 (INSN_EL, PSTATE_GET, PSTATE_SET),
+  INSN_EL (SFENCE), /* Store-ordering barrier, with memory-observation semantics. */
+  /* Controlled binary32 arithmetic: integer bit-pattern operands a,b and x86 MXCSR RC bits.
+     Result packs binary32/int32 bits in bits 31:0 and x86 FP exception flags in bits 37:32.
+     Host FP control/status are preserved. FTZ/DAZ are disabled. Unary/conversion operations
+     ignore b. */
+  REP8 (INSN_EL, F32ADD, F32SUB, F32MUL, F32DIV, F32SQRT, I32TOF32, F32TOI32, F32TOI32Z),
+  /* Four controlled binary32 lanes in low/high integer bit carriers. Outputs are result
+     low64, high64, and x86 exception flags; inputs are a low64/high64, b low64/high64,
+     and MXCSR. SQRT/RCP/RSQRT are unary: they omit the two b carriers.
+     RCP computes 1/a; RSQRT computes 1/round_f32(sqrt(a)), with both operations
+     rounded under MXCSR.RC and their exception flags combined. These use full
+     divide/sqrt operations, never host approximation estimates. All inputs are read
+     before any output, including aliased carriers. */
+  REP7 (INSN_EL, F32X4ADD, F32X4MUL, F32X4SUB, F32X4DIV, F32X4SQRT, F32X4RCP, F32X4RSQRT),
+  /* Two signed int32 lanes -> two binary32 lanes. Outputs: packed low64 result,
+     x86 exception flags. Inputs: packed int32 bits, MXCSR. The same controlled
+     rounding/host-state and read-all-inputs-before-outputs contract applies. */
+  INSN_EL (I32X2TOF32),
+  /* Exact 0/1 equality without touching host flags. */
+  REP2 (INSN_EL, EQNEUTRAL, EQSNEUTRAL),
+  /* Finite FP comparison while preserving an existing guest PSTATE image. The second output is
+     the dependency token restored from operand four. */
+  REP4 (INSN_EL, FEQPSTATE, DEQPSTATE, FLTPSTATE, DLTPSTATE),
+  /* Ordered x87 comparison image in AH positions: equal -> 0x40, less -> 1,
+     otherwise zero. PSTATE forms also return/restore the saved integer NZCV token, as above. */
+  REP4 (INSN_EL, FCMPX87, DCMPX87, FCMPX87PSTATE, DCMPX87PSTATE),
+  REP8 (INSN_EL, PSTATE_O, PSTATE_C, PSTATE_NC, PSTATE_Z, PSTATE_S, PSTATE_L,
+        PSTATE_LE, PSTATE_LS),
+  REP8 (INSN_EL, PSTATE_BVS, PSTATE_BVC, PSTATE_BCS, PSTATE_BCC,
+        PSTATE_BEQ, PSTATE_BNE, PSTATE_BLS, PSTATE_BHI),
+  REP6 (INSN_EL, PSTATE_BMI, PSTATE_BPL, PSTATE_BLT, PSTATE_BGE,
+        PSTATE_BLE, PSTATE_BGT),
+  /* Branch directly on an ARM-layout NZCV snapshot held in a GPR. */
+  REP8 (INSN_EL, NZCV_BVS, NZCV_BVC, NZCV_BCS, NZCV_BCC,
+        NZCV_BEQ, NZCV_BNE, NZCV_BMI, NZCV_BPL),
+  /* Insert the low source byte at a fixed destination bit position.  The first source is the
+     preserved base and may equal the destination. */
+  REP5 (INSN_EL, BFI8_0, BFI8_8, BFI8_16, BFI8_24, BFI8_32),
+  INSN_EL (BFI16_0),
   REP5 (INSN_EL, EQ, EQS, FEQ, DEQ, LDEQ),                   /* Equality */
   REP5 (INSN_EL, NE, NES, FNE, DNE, LDNE),                   /* Inequality */
   REP7 (INSN_EL, LT, LTS, ULT, ULTS, FLT, DLT, LDLT),        /* Less then */
@@ -150,14 +230,61 @@ typedef enum {
                              integer (block type) */
   INSN_EL (VA_START),
   INSN_EL (VA_END),                    /* operand is va_list */
+  /* store mem <- value and normally fall through; control may enter label. */
+  INSN_EL (FAULT_STORE),
   INSN_EL (LABEL),                     /* One immediate operand is unique label number  */
   INSN_EL (UNSPEC),                    /* First operand unspec code and the rest are args */
   REP3 (INSN_EL, PRSET, PRBEQ, PRBNE), /* work with properties */
-  INSN_EL (USE), /* Used only internally in the generator, all operands are input */
+  // All operands are inputs.
+  INSN_EL (USE),
   INSN_EL (PHI), /* Used only internally in the generator, the first operand is output */
+  /* dst, parameter id, initial bits. */
+  INSN_EL (STENCIL_CONST),
+  /* dst: the host's virtual counter (AArch64 CNTVCT_EL0). */
+  INSN_EL (READ_COUNTER),
+  /* 128-bit vector values: four 32-bit lanes, lane 0 in the low bits.  VMOV moves a register or
+     memory: register <- register, register <- memory, memory <- register.  Lane operations on
+     binary32, VF*, round under the ambient FP control.  Scalar forms, the ...S codes, operate on
+     lane 0 and take lanes 1-3 from their first source.  Immediates are integer operands. */
+  REP3 (INSN_EL, VMOV, VZERO, VDUP32),                       /* VDUP32: low 32 bits of an int */
+  REP4 (INSN_EL, VAND, VOR, VXOR, VANDN),                    /* VANDN: ~a & b, as x86 ANDNPS */
+  REP4 (INSN_EL, VADD32, VSUB32, VSHL32I, VUSHR32I),         /* shifts by an immediate count */
+  REP4 (INSN_EL, VCMEQ32, VCMHI32, VUMINV32, VBSL),          /* VCMHI32 unsigned; VUMINV32 -> int;
+                                                                VBSL d,mask,a,b: (mask&a)|(~mask&b) */
+  REP5 (INSN_EL, VFADD32, VFSUB32, VFMUL32, VFDIV32, VFSQRT32),
+  REP5 (INSN_EL, VFADD32S, VFSUB32S, VFMUL32S, VFDIV32S, VFSQRT32S), /* VFSQRT32S d,a,b: a with
+                                                                lane 0 = sqrt (b lane 0) */
+  REP3 (INSN_EL, VFCMEQ32, VFCMGT32, VFCMGE32),              /* all-ones lanes where true */
+  REP4 (INSN_EL, VSCVTF32, VFRINTX32, VFRINTZ32, VFCVTZS32), /* int32->f32; round to integral
+                                                                (ambient / toward zero); f32->int32
+                                                                toward zero (saturating) */
+  REP3 (INSN_EL, VZIP1_32, VZIP2_32, VSHUF32),               /* VSHUF32 d,a,b,imm: lanes 0-1 from
+                                                                a, 2-3 from b (x86 SHUFPS) */
+  REP4 (INSN_EL, VINSLO64, VINSHI64, VEXTLO64, VEXTHI64),    /* a 64-bit half <-> an int */
+  REP2 (INSN_EL, VINSLOD, VEXTLOD),                          /* the low half <-> a double reg */
+  REP3 (INSN_EL, VINS32, VEXT32, VSIGNMASK32),               /* lane imm; VSIGNMASK32 -> int */
+  REP2 (INSN_EL, VSSHR32I, VCMGT32),                         /* signed: shift right, a > b */
+  REP2 (INSN_EL, VSMULL32LO, VSMULL32HI),                    /* signed 32x32->64: lanes 0-1
+                                                                (LO) or 2-3 (HI) to two I64 */
+  /* two 64-bit lanes: */
+  REP3 (INSN_EL, VADD64, VSUB64, VCMGT64),                   /* VCMGT64 signed */
+  REP3 (INSN_EL, VSHL64I, VUSHR64I, VSSHR64I),               /* shifts by an immediate count */
+  INSN_EL (VINSV32),                                         /* d,a,b,sel: a with lane sel&3
+                                                                from b's lane sel>>2 */
+  REP2 (INSN_EL, VFROMI32, VFROMI64),                        /* an int's low 32 or 64 bits
+                                                                in lane 0, the rest zero */
+  INSN_EL (VMOVI32),                                         /* d,imm: imm in each 32-bit lane,
+                                                                one an AArch64 MOVI or MVNI
+                                                                encodes */
+  INSN_EL (FPCTL),                                           /* dst: the FP control word */
   INSN_EL (INVALID_INSN),
   INSN_EL (INSN_BOUND), /* Should be the last  */
 } MIR_insn_code_t;
+
+#define MIR_USE_ASYNC_MEMORY UINT64_C (0x4a4f434153544146) /* "JOCASTAF" */
+#define MIR_USE_CODE_MARKER UINT64_C (0x4a4f434d41524b52) /* "JOCMARKR" */
+/* A zero-code position marker.  Operand 1 is an embedder-defined marker id. */
+#define MIR_USE_PROFILE_MARKER UINT64_C (0x4a4f4350524f464c) /* "JOCPROFL" */
 
 #define TYPE_EL(t) MIR_T_##t
 
@@ -165,7 +292,7 @@ typedef enum {
 /* Data types: */
 typedef enum {
   REP8 (TYPE_EL, I8, U8, I16, U16, I32, U32, I64, U64), /* Integer types of different size: */
-  REP3 (TYPE_EL, F, D, LD),                             /* Float or (long) double type */
+  REP4 (TYPE_EL, F, D, LD, V128),                       /* Float, (long) double, 128-bit vector */
   REP2 (TYPE_EL, P, BLK),                               /* Pointer, memory blocks */
   TYPE_EL (RBLK) = TYPE_EL (BLK) + MIR_BLK_NUM,         /* return block */
   REP2 (TYPE_EL, UNDEF, BOUND),
@@ -175,7 +302,7 @@ static inline int MIR_int_type_p (MIR_type_t t) {
   return (MIR_T_I8 <= t && t <= MIR_T_U64) || t == MIR_T_P;
 }
 
-static inline int MIR_fp_type_p (MIR_type_t t) { return MIR_T_F <= t && t <= MIR_T_LD; }
+static inline int MIR_fp_type_p (MIR_type_t t) { return MIR_T_F <= t && t <= MIR_T_V128; }
 
 static inline int MIR_blk_type_p (MIR_type_t t) { return MIR_T_BLK <= t && t < MIR_T_RBLK; }
 static inline int MIR_all_blk_type_p (MIR_type_t t) { return MIR_T_BLK <= t && t <= MIR_T_RBLK; }
@@ -225,6 +352,8 @@ typedef struct {
   MIR_alias_t nonalias; /* 0 for ignoring, memory with the same nonalias is not aliased */
   /* Used internally: mem operand with the same nonzero nloc always refers to the same memory */
   uint32_t nloc;
+  /* Optional zero-based embedder marker plus one.  Zero means unmarked. */
+  uint32_t code_marker;
   /* 0 and MIR_NON_VAR means no reg for correspondingly for memory and var memory. */
   MIR_reg_t base, index;
   MIR_disp_t disp;
@@ -239,7 +368,7 @@ typedef const char *MIR_name_t;
 /* Operand mode */
 typedef enum {
   REP8 (OP_EL, UNDEF, REG, VAR, INT, UINT, FLOAT, DOUBLE, LDOUBLE),
-  REP6 (OP_EL, REF, STR, MEM, VAR_MEM, LABEL, BOUND),
+  REP7 (OP_EL, V128, REF, STR, MEM, VAR_MEM, LABEL, BOUND), /* V128: a value mode only */
 } MIR_op_mode_t;
 
 typedef struct MIR_item *MIR_item_t;
@@ -296,6 +425,19 @@ typedef struct MIR_var {
   size_t size; /* ignored for type != [MIR_T_BLK .. MIR_T_RBLK] */
 } MIR_var_t;
 
+typedef enum {
+  MIR_STENCIL_PATCH_CONST64,
+  MIR_STENCIL_PATCH_JRET,
+  MIR_STENCIL_PATCH_LOCAL_ABS64,
+} MIR_stencil_patch_kind_t;
+typedef struct {
+  MIR_stencil_patch_kind_t kind;
+  size_t offset;
+  uint64_t parameter_id, initial_bits;
+  size_t target_offset;
+  MIR_reg_t reg;
+} MIR_stencil_patch_t;
+
 DEF_VARR (MIR_var_t);
 
 /* Function definition */
@@ -312,6 +454,21 @@ typedef struct MIR_func {
   VARR (MIR_var_t) * vars;        /* args and locals but temps */
   VARR (MIR_var_t) * global_vars; /* can be NULL */
   void *machine_code;             /* address of generated machine code or NULL */
+  size_t machine_code_len;
+  char machine_code_prefix_p;
+  char aarch64_preserve_none_p;
+  void (*machine_code_stencil) (void *data, size_t code_len, size_t executable_len,
+                                const MIR_stencil_patch_t *patches, size_t count);
+  void *machine_code_stencil_data;
+  void (*machine_code_fault_store) (void *data, size_t store_offset,
+                                    size_t exceptional_offset, MIR_insn_t store_insn);
+  void *machine_code_fault_store_data;
+  void (*machine_code_seam) (void *data, void *code, size_t bytes, uint64_t live, size_t stack_args);
+  void *machine_code_seam_data;
+  void (*machine_code_marker) (void *data, uint64_t id, size_t offset, MIR_reg_t marker_reg,
+                               MIR_insn_t marker_insn);
+  void *machine_code_marker_data;
+  char x86_native_reciprocal_p;
   void *call_addr; /* address to call the function, it can be the same as machine_code */
   void *internal;  /* internal data structure */
   struct MIR_lref_data *first_lref; /* label addr data of the func: defined by module load */
@@ -322,6 +479,7 @@ typedef struct MIR_proto {
   uint32_t nres;
   MIR_type_t *res_types;   /* != MIR_T_UNDEF */
   char vararg_p;           /* flag of variable number of arguments */
+  char light_p;
   VARR (MIR_var_t) * args; /* args name can be NULL */
 } *MIR_proto_t;
 
@@ -451,7 +609,9 @@ static inline int MIR_int_branch_code_p (MIR_insn_code_t code) {
           || code == MIR_BLES || code == MIR_UBLE || code == MIR_UBLES || code == MIR_BGT
           || code == MIR_BGTS || code == MIR_UBGT || code == MIR_UBGTS || code == MIR_BGE
           || code == MIR_BGES || code == MIR_UBGE || code == MIR_UBGES || code == MIR_BO
-          || code == MIR_UBO || code == MIR_BNO || code == MIR_UBNO);
+          || code == MIR_UBO || code == MIR_BNO || code == MIR_UBNO
+          || (code >= MIR_PSTATE_BVS && code <= MIR_PSTATE_BGT)
+          || (code >= MIR_NZCV_BVS && code <= MIR_NZCV_BPL));
 }
 
 static inline int MIR_branch_code_p (MIR_insn_code_t code) {
@@ -459,7 +619,8 @@ static inline int MIR_branch_code_p (MIR_insn_code_t code) {
 }
 
 static inline int MIR_any_branch_code_p (MIR_insn_code_t code) {
-  return (MIR_branch_code_p (code) || code == MIR_JMPI || code == MIR_SWITCH);
+  return (MIR_branch_code_p (code) || code == MIR_JMPI || code == MIR_SWITCH
+          || code == MIR_FAULT_STORE);
 }
 
 static inline int MIR_addr_code_p (MIR_insn_code_t code) {
@@ -492,8 +653,15 @@ static inline MIR_context_t MIR_init (void) {
 
 extern void MIR_finish (MIR_context_t ctx);
 
+extern void MIR_set_thunk_prefix (MIR_context_t ctx, size_t prefix_size, size_t entry_alignment);
+extern size_t MIR_get_thunk_prefix_size (MIR_context_t ctx);
+extern void *MIR_get_thunk_prefix (MIR_context_t ctx, void *entry);
+extern void MIR_update_thunk_prefix (MIR_context_t ctx, void *entry, size_t offset,
+                                     const void *data, size_t len);
+
 extern MIR_module_t MIR_new_module (MIR_context_t ctx, const char *name);
 extern DLIST (MIR_module_t) * MIR_get_module_list (MIR_context_t ctx);
+extern void MIR_remove_module (MIR_context_t ctx, MIR_module_t module);
 extern MIR_item_t MIR_new_import (MIR_context_t ctx, const char *name);
 extern MIR_item_t MIR_new_export (MIR_context_t ctx, const char *name);
 extern MIR_item_t MIR_new_forward (MIR_context_t ctx, const char *name);
@@ -518,6 +686,7 @@ extern MIR_item_t MIR_new_vararg_proto_arr (MIR_context_t ctx, const char *name,
                                             MIR_type_t *res_types, size_t nargs, MIR_var_t *vars);
 extern MIR_item_t MIR_new_vararg_proto (MIR_context_t ctx, const char *name, size_t nres,
                                         MIR_type_t *res_types, size_t nargs, ...);
+extern void MIR_set_proto_light (MIR_context_t ctx, MIR_item_t proto_item);
 extern MIR_item_t MIR_new_func_arr (MIR_context_t ctx, const char *name, size_t nres,
                                     MIR_type_t *res_types, size_t nargs, MIR_var_t *vars);
 extern MIR_item_t MIR_new_func (MIR_context_t ctx, const char *name, size_t nres,
@@ -617,6 +786,7 @@ extern void MIR_read_with_func (MIR_context_t ctx, int (*const reader_func) (MIR
 
 #if !MIR_NO_SCAN
 extern void MIR_scan_string (MIR_context_t ctx, const char *str);
+extern void MIR_scan_string_with_uses (MIR_context_t ctx, const char *str);
 #endif
 
 extern MIR_item_t MIR_get_global_item (MIR_context_t ctx, const char *name);
@@ -683,6 +853,7 @@ extern MIR_item_t _MIR_builtin_func (MIR_context_t ctx, MIR_module_t module, con
                                      void *addr);
 extern void _MIR_flush_code_cache (void *start, void *bound);
 extern uint8_t *_MIR_publish_code (MIR_context_t ctx, const uint8_t *code, size_t code_len);
+extern uint8_t *_MIR_publish_thunk (MIR_context_t ctx, const uint8_t *code, size_t code_len);
 extern uint8_t *_MIR_get_new_code_addr (MIR_context_t ctx, size_t size);
 extern uint8_t *_MIR_publish_code_by_addr (MIR_context_t ctx, void *addr, const uint8_t *code,
                                            size_t code_len);

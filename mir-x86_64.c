@@ -177,7 +177,7 @@ static const uint8_t long_jmp_pattern[] = {
 void *_MIR_get_thunk (MIR_context_t ctx) {
   void *res;
   assert (sizeof (short_jmp_pattern) == sizeof (long_jmp_pattern));
-  res = _MIR_publish_code (ctx, short_jmp_pattern, sizeof (short_jmp_pattern));
+  res = _MIR_publish_thunk (ctx, short_jmp_pattern, sizeof (short_jmp_pattern));
   return res;
 }
 

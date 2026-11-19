@@ -129,7 +129,7 @@ void *_MIR_get_thunk (MIR_context_t ctx) {
     /* max 3-insns and aligned abs addr */
     TARGET_NOP, TARGET_NOP, TARGET_NOP, TARGET_NOP, TARGET_NOP, TARGET_NOP,
   };
-  return _MIR_publish_code (ctx, (uint8_t *) call_pat, sizeof (call_pat));
+  return _MIR_publish_thunk (ctx, (uint8_t *) call_pat, sizeof (call_pat));
 }
 
 static int get_jump_code (uint32_t *insns, void *to, int64_t offset, int temp_hard_reg) {

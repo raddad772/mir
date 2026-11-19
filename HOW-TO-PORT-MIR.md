@@ -27,7 +27,12 @@ examine existing files `mir-x86_64.c`, `mir-aarhc64.c`,
   * `void *_MIR_get_thunk (MIR_context_t ctx)` generates small code (thunk) and
     returns address to the code.  The code redirects control flow to
     address stored in it.  The address is not defined by the function
-    but can be set by the following function
+    but can be set by the following function.  Publish an ordinary function
+    thunk with `_MIR_publish_thunk`, not `_MIR_publish_code`: the former is
+    identical by default, but also honors the context's optional mutable
+    prefix and aligned-entry policy configured by `MIR_set_thunk_prefix`.
+    Lazy basic-block thunks are a separate implementation detail and remain
+    prefix-free unless their API explicitly acquires the same contract
 
   * `void _MIR_redirect_thunk (MIR_context_t ctx, void *thunk, void
     *to)` sets up address in the thunk given as the 2nd argument to

@@ -23,6 +23,7 @@ typedef struct MIR_code_alloc {
   int (*mem_unmap) (void *, size_t, void *);
   int (*mem_protect) (void *, size_t, MIR_mem_protect_t, void *);
   void *user_data;
+  int (*mem_write_data) (void *, const void *, size_t, void *);
 } *MIR_code_alloc_t;
 
 static inline void *MIR_mem_map (MIR_code_alloc_t code_alloc, size_t len) {

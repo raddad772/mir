@@ -6,6 +6,9 @@
 
 #include "mir-alloc.h"
 #include "mir.h"
+#include <math.h>
+#include <fenv.h>
+#pragma STDC FENV_ACCESS ON
 #ifdef MIR_NO_INTERP
 static void interp_init (MIR_context_t ctx) {}
 static void finish_func_interpretation (MIR_item_t func_item, MIR_alloc_t alloc) {}
@@ -66,7 +69,8 @@ typedef enum {
   REP7 (IC_EL, STI8, STU8, STI16, STU16, STI32, STU32, STI64),
   REP8 (IC_EL, STF, STD, STLD, MOVI, MOVP, MOVF, MOVD, MOVLD),
   REP6 (IC_EL, IMM_CALL, IMM_JCALL, MOVFG, FMOVFG, DMOVFG, LDMOVFG),
-  REP5 (IC_EL, MOVTG, FMOVTG, DMOVTG, LDMOVTG, INSN_BOUND),
+  REP4 (IC_EL, MOVTG, FMOVTG, DMOVTG, LDMOVTG),
+  REP3 (IC_EL, LDV128, STV128, INSN_BOUND),
 } MIR_full_insn_code_t;
 #undef REP_SEP
 
@@ -186,6 +190,21 @@ static void generate_icode (MIR_context_t ctx, MIR_item_t func_item) {
 
   VARR_TRUNC (MIR_insn_t, branches, 0);
   VARR_TRUNC (MIR_val_t, code_varr, 0);
+  MIR_reg_t v128_base = 0, max_reg = 0;
+  int v128_p = FALSE;
+  for (insn = DLIST_HEAD (MIR_insn_t, func->insns); insn != NULL;
+       insn = DLIST_NEXT (MIR_insn_t, insn)) {
+    if (insn->code >= MIR_VMOV && insn->code <= MIR_FPCTL) v128_p = TRUE;
+    for (i = 0; i < MIR_insn_nops (ctx, insn); i++)
+      if (insn->ops[i].mode == MIR_OP_REG) {
+        update_max_nreg (insn->ops[i].u.reg, &max_reg);
+      } else if (insn->ops[i].mode == MIR_OP_MEM) {
+        update_max_nreg (insn->ops[i].u.mem.base, &max_reg);
+        update_max_nreg (insn->ops[i].u.mem.index, &max_reg);
+      }
+  }
+  v128_base = max_reg + 1;
+#define V128_SLOT(op) (v128_base + 2 * (op).u.reg)
   for (insn = DLIST_HEAD (MIR_insn_t, func->insns); insn != NULL;
        insn = DLIST_NEXT (MIR_insn_t, insn)) {
     MIR_insn_code_t code = insn->code;
@@ -193,7 +212,50 @@ static void generate_icode (MIR_context_t ctx, MIR_item_t func_item) {
     MIR_op_t *ops = insn->ops;
 
     insn->data = (void *) VARR_LENGTH (MIR_val_t, code_varr);
+    if (code >= MIR_VMOV && code <= MIR_FPCTL) {
+      if (code == MIR_VMOV && (ops[0].mode == MIR_OP_MEM || ops[1].mode == MIR_OP_MEM)) {
+        int store_p = ops[0].mode == MIR_OP_MEM;
+        push_insn_start (interp_ctx, store_p ? IC_STV128 : IC_LDV128, insn);
+        v.i = V128_SLOT (ops[store_p ? 1 : 0]);
+        VARR_PUSH (MIR_val_t, code_varr, v);
+        push_mem (interp_ctx, ops[store_p ? 0 : 1]);
+        continue;
+      }
+      push_insn_start (interp_ctx, code, insn);
+      for (i = 0; i < nops; i++) {
+        if (ops[i].mode == MIR_OP_REG)
+          v.i = MIR_reg_type (ctx, ops[i].u.reg, func) == MIR_T_V128 ? V128_SLOT (ops[i])
+                                                                      : get_reg (ops[i], &max_nreg);
+        else if (ops[i].mode == MIR_OP_INT || ops[i].mode == MIR_OP_UINT)
+          v.u = ops[i].u.u;
+        else
+          MIR_get_error_func (ctx) (MIR_invalid_insn_error, "wrong operand of a vector insn");
+        VARR_PUSH (MIR_val_t, code_varr, v);
+      }
+      continue;
+    }
     switch (code) {
+    case MIR_FAULT_STORE:
+      push_insn_start (interp_ctx,
+                       ops[1].u.mem.type == MIR_T_F ? IC_STF
+                       : ops[1].u.mem.type == MIR_T_D ? IC_STD
+                                                        : get_int_mem_insn_code (FALSE,
+                                                                                 ops[1].u.mem.type),
+                       insn);
+      v.i = get_reg (ops[2], &max_nreg);
+      VARR_PUSH (MIR_val_t, code_varr, v);
+      push_mem (interp_ctx, ops[1]);
+      break;
+    case MIR_READ_COUNTER:
+      MIR_get_error_func (ctx) (MIR_invalid_insn_error, "read_counter is not interpretable");
+      break;
+    case MIR_STENCIL_CONST:
+      push_insn_start (interp_ctx, IC_MOVI, insn);
+      v.i = get_reg (ops[0], &max_nreg);
+      VARR_PUSH (MIR_val_t, code_varr, v);
+      v.u = ops[2].u.u;
+      VARR_PUSH (MIR_val_t, code_varr, v);
+      break;
     case MIR_MOV: /* loads, imm moves */
       if (ops[0].mode == MIR_OP_MEM) {
         push_insn_start (interp_ctx, get_int_mem_insn_code (FALSE, ops[0].u.mem.type), insn);
@@ -517,6 +579,8 @@ static void generate_icode (MIR_context_t ctx, MIR_item_t func_item) {
       *(int64_t *) lref->load_addr
         = (int64_t) lref->label->data - (int64_t) lref->label2->data + lref->disp;
   }
+  if (v128_p && max_nreg < v128_base + 2 * max_reg + 1) max_nreg = v128_base + 2 * max_reg + 1;
+#undef V128_SLOT
   mir_assert (max_nreg < MIR_MAX_REG_NUM);
   func_desc->nregs = max_nreg + 1;
   func_desc->func_item = func_item;
@@ -955,6 +1019,48 @@ static code_t call_insn_execute (MIR_context_t ctx, code_t pc, MIR_val_t *bp, co
   return pc;
 }
 
+typedef union {
+  uint64_t q[2];
+  uint32_t u[4];
+  int32_t s[4];
+  float f[4];
+} v128_t;
+static ALWAYS_INLINE v128_t get_v128 (MIR_val_t *bp, code_t c) {
+  v128_t v;
+  int64_t slot = get_i (c);
+  v.q[0] = bp[slot].u;
+  v.q[1] = bp[slot + 1].u;
+  return v;
+}
+static ALWAYS_INLINE void set_v128 (MIR_val_t *bp, code_t c, v128_t v) {
+  int64_t slot = get_i (c);
+  bp[slot].u = v.q[0];
+  bp[slot + 1].u = v.q[1];
+}
+/* VFCVTZS32, as AArch64 FCVTZS: toward zero, saturating, NaN to 0. */
+static int32_t v128_f2i_trunc (float x) {
+  if (x != x) return 0;
+  if (x >= 2147483648.0f) return INT32_MAX;
+  if (x < -2147483648.0f) return INT32_MIN;
+  return (int32_t) x;
+}
+/* Rounding to an integral value quiets a signaling NaN. */
+static float v128_rint (float x) { return x != x ? x + x : rintf (x); }
+static float v128_trunc (float x) { return x != x ? x + x : truncf (x); }
+static uint64_t v128_fpctl (void) {
+#if defined(__aarch64__)
+  uint64_t v;
+  __asm__ volatile ("mrs %0, fpcr" : "=r"(v));
+  return v;
+#elif defined(__x86_64__)
+  uint32_t v;
+  __asm__ volatile ("stmxcsr %0" : "=m"(v));
+  return v;
+#else
+  return 0;
+#endif
+}
+
 static int64_t addr_offset8, addr_offset16, addr_offset32;
 
 static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *bp,
@@ -993,13 +1099,28 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
     REP6 (LAB_EL, MIR_EXT8, MIR_EXT16, MIR_EXT32, MIR_UEXT8, MIR_UEXT16, MIR_UEXT32);
     REP6 (LAB_EL, MIR_I2F, MIR_I2D, MIR_I2LD, MIR_UI2F, MIR_UI2D, MIR_UI2LD);
     REP8 (LAB_EL, MIR_F2I, MIR_D2I, MIR_LD2I, MIR_F2D, MIR_F2LD, MIR_D2F, MIR_D2LD, MIR_LD2F);
-    REP6 (LAB_EL, MIR_LD2D, MIR_NEG, MIR_NEGS, MIR_FNEG, MIR_DNEG, MIR_LDNEG);
+    REP8 (LAB_EL, MIR_LD2D, MIR_NEG, MIR_NEGS, MIR_FNEG, MIR_DNEG, MIR_LDNEG, MIR_FSQRT,
+          MIR_DSQRT);
+    REP4 (LAB_EL, MIR_FROUNDN, MIR_FROUNDM, MIR_FROUNDP, MIR_FROUNDZ);
+    REP8 (LAB_EL, MIR_MMX_PMINUB, MIR_MMX_PMAXUB, MIR_MMX_PAVGB, MIR_MMX_PAVGW,
+          MIR_MMX_PMULHUW, MIR_MMX_PMINSW, MIR_MMX_PMAXSW, MIR_MMX_PSADBW);
+    REP4 (LAB_EL, MIR_I2FB, MIR_I2DB, MIR_F2IB, MIR_D2IB);
+    REP4 (LAB_EL, MIR_FCMPX87, MIR_DCMPX87, MIR_FCMPX87PSTATE, MIR_DCMPX87PSTATE);
+    REP4 (LAB_EL, MIR_FEQPSTATE, MIR_DEQPSTATE, MIR_FLTPSTATE, MIR_DLTPSTATE);
+    REP2 (LAB_EL, MIR_PSTATE_GET, MIR_PSTATE_SET);
+    LAB_EL (MIR_SFENCE);
+    REP8 (LAB_EL, MIR_F32ADD, MIR_F32SUB, MIR_F32MUL, MIR_F32DIV, MIR_F32SQRT, MIR_I32TOF32, MIR_F32TOI32, MIR_F32TOI32Z);
+    REP8 (LAB_EL, MIR_F32X4ADD, MIR_F32X4MUL, MIR_F32X4SUB, MIR_F32X4DIV,
+          MIR_F32X4SQRT, MIR_F32X4RCP, MIR_F32X4RSQRT, MIR_I32X2TOF32);
+    REP2 (LAB_EL, MIR_ADD32NZCV, MIR_SUB32NZCV);
     REP6 (LAB_EL, MIR_ADDR, MIR_ADDR8, MIR_ADDR16, MIR_ADDR32, MIR_ADD, MIR_ADDS);
     REP8 (LAB_EL, MIR_FADD, MIR_DADD, MIR_LDADD, MIR_SUB, MIR_SUBS, MIR_FSUB, MIR_DSUB, MIR_LDSUB);
     REP8 (LAB_EL, MIR_MUL, MIR_MULS, MIR_FMUL, MIR_DMUL, MIR_LDMUL, MIR_DIV, MIR_DIVS, MIR_UDIV);
     REP8 (LAB_EL, MIR_UDIVS, MIR_FDIV, MIR_DDIV, MIR_LDDIV, MIR_MOD, MIR_MODS, MIR_UMOD, MIR_UMODS);
     REP8 (LAB_EL, MIR_AND, MIR_ANDS, MIR_OR, MIR_ORS, MIR_XOR, MIR_XORS, MIR_LSH, MIR_LSHS);
     REP8 (LAB_EL, MIR_RSH, MIR_RSHS, MIR_URSH, MIR_URSHS, MIR_EQ, MIR_EQS, MIR_FEQ, MIR_DEQ);
+    REP5 (LAB_EL, MIR_BFI8_0, MIR_BFI8_8, MIR_BFI8_16, MIR_BFI8_24, MIR_BFI8_32);
+    LAB_EL (MIR_BFI16_0);
     REP8 (LAB_EL, MIR_LDEQ, MIR_NE, MIR_NES, MIR_FNE, MIR_DNE, MIR_LDNE, MIR_LT, MIR_LTS);
     REP8 (LAB_EL, MIR_ULT, MIR_ULTS, MIR_FLT, MIR_DLT, MIR_LDLT, MIR_LE, MIR_LES, MIR_ULE);
     REP8 (LAB_EL, MIR_ULES, MIR_FLE, MIR_DLE, MIR_LDLE, MIR_GT, MIR_GTS, MIR_UGT, MIR_UGTS);
@@ -1022,6 +1143,23 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
     REP3 (LAB_EL, IC_MOVLD, IC_IMM_CALL, IC_IMM_JCALL);
     REP4 (LAB_EL, IC_MOVFG, IC_FMOVFG, IC_DMOVFG, IC_LDMOVFG);
     REP4 (LAB_EL, IC_MOVTG, IC_FMOVTG, IC_DMOVTG, IC_LDMOVTG);
+    REP2 (LAB_EL, IC_LDV128, IC_STV128);
+    REP3 (LAB_EL, MIR_VMOV, MIR_VZERO, MIR_VDUP32);
+    REP4 (LAB_EL, MIR_VAND, MIR_VOR, MIR_VXOR, MIR_VANDN);
+    REP4 (LAB_EL, MIR_VADD32, MIR_VSUB32, MIR_VSHL32I, MIR_VUSHR32I);
+    REP4 (LAB_EL, MIR_VCMEQ32, MIR_VCMHI32, MIR_VUMINV32, MIR_VBSL);
+    REP5 (LAB_EL, MIR_VFADD32, MIR_VFSUB32, MIR_VFMUL32, MIR_VFDIV32, MIR_VFSQRT32);
+    REP5 (LAB_EL, MIR_VFADD32S, MIR_VFSUB32S, MIR_VFMUL32S, MIR_VFDIV32S, MIR_VFSQRT32S);
+    REP3 (LAB_EL, MIR_VFCMEQ32, MIR_VFCMGT32, MIR_VFCMGE32);
+    REP4 (LAB_EL, MIR_VSCVTF32, MIR_VFRINTX32, MIR_VFRINTZ32, MIR_VFCVTZS32);
+    REP3 (LAB_EL, MIR_VZIP1_32, MIR_VZIP2_32, MIR_VSHUF32);
+    REP4 (LAB_EL, MIR_VINSLO64, MIR_VINSHI64, MIR_VEXTLO64, MIR_VEXTHI64);
+    REP2 (LAB_EL, MIR_VINSLOD, MIR_VEXTLOD);
+    REP3 (LAB_EL, MIR_VINS32, MIR_VEXT32, MIR_VSIGNMASK32);
+    REP4 (LAB_EL, MIR_VSSHR32I, MIR_VCMGT32, MIR_VSMULL32LO, MIR_VSMULL32HI);
+    REP6 (LAB_EL, MIR_VADD64, MIR_VSUB64, MIR_VCMGT64, MIR_VSHL64I, MIR_VUSHR64I, MIR_VSSHR64I);
+    REP4 (LAB_EL, MIR_VINSV32, MIR_VFROMI32, MIR_VFROMI64, MIR_VMOVI32);
+    LAB_EL (MIR_FPCTL);
     return;
   }
 #undef REP_SEP
@@ -1159,6 +1297,37 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
     *r = (double) i;
     END_INSN;
   }
+  CASE (MIR_I2FB, 2) {
+    float *r = get_fop (bp, ops);
+    int64_t i = *get_iop (bp, ops + 1);
+    uint32_t u = (uint32_t) i;
+
+    memcpy (r, &u, sizeof (float));
+    END_INSN;
+  }
+  CASE (MIR_I2DB, 2) {
+    double *r = get_dop (bp, ops);
+    int64_t i = *get_iop (bp, ops + 1);
+
+    memcpy (r, &i, sizeof (double));
+    END_INSN;
+  }
+  CASE (MIR_F2IB, 2) {
+    int64_t *r = get_iop (bp, ops);
+    float f = *get_fop (bp, ops + 1);
+    uint32_t u;
+
+    memcpy (&u, &f, sizeof (float));
+    *r = u;
+    END_INSN;
+  }
+  CASE (MIR_D2IB, 2) {
+    int64_t *r = get_iop (bp, ops);
+    double d = *get_dop (bp, ops + 1);
+
+    memcpy (r, &d, sizeof (double));
+    END_INSN;
+  }
   CASE (MIR_I2LD, 2) {
     long double *r = get_ldop (bp, ops);
     int64_t i = *get_iop (bp, ops + 1);
@@ -1260,6 +1429,37 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
   SCASE (MIR_DNEG, 2, DOP2 (-));
   SCASE (MIR_LDNEG, 2, LDOP2 (-));
 
+  CASE (MIR_FSQRT, 2) {
+    float *r = get_fop (bp, ops), v = *get_fop (bp, ops + 1);
+    *r = sqrtf (v);
+    END_INSN;
+  }
+  CASE (MIR_DSQRT, 2) {
+    double *r = get_dop (bp, ops), v = *get_dop (bp, ops + 1);
+    *r = sqrt (v);
+    END_INSN;
+  }
+  CASE (MIR_FROUNDN, 2) {
+    float *r = get_fop (bp, ops), v = *get_fop (bp, ops + 1);
+    *r = __builtin_roundevenf (v);
+    END_INSN;
+  }
+  CASE (MIR_FROUNDM, 2) {
+    float *r = get_fop (bp, ops), v = *get_fop (bp, ops + 1);
+    *r = floorf (v);
+    END_INSN;
+  }
+  CASE (MIR_FROUNDP, 2) {
+    float *r = get_fop (bp, ops), v = *get_fop (bp, ops + 1);
+    *r = ceilf (v);
+    END_INSN;
+  }
+  CASE (MIR_FROUNDZ, 2) {
+    float *r = get_fop (bp, ops), v = *get_fop (bp, ops + 1);
+    *r = truncf (v);
+    END_INSN;
+  }
+
   CASE (MIR_ADDR8, 2) {
     offset = addr_offset8;
     goto common_addr;
@@ -1327,6 +1527,726 @@ common_addr:;
   SCASE (MIR_RSHS, 3, IOP3S (>>));
   SCASE (MIR_URSH, 3, UIOP3 (>>));
   SCASE (MIR_URSHS, 3, UIOP3S (>>));
+
+  CASE (MIR_ADD32NZCV, 4) {
+    int64_t *rr = get_iop (bp, ops);
+    int64_t *rf = get_iop (bp, ops + 1);
+    const uint32_t a = (uint32_t) *get_iop (bp, ops + 2);
+    const uint32_t b = (uint32_t) *get_iop (bp, ops + 3);
+    const uint64_t wide = (uint64_t) a + b;
+    const uint32_t r = (uint32_t) wide;
+    const uint64_t n = (uint64_t) (r >> 31);
+    const uint64_t z = r == 0;
+    const uint64_t c = wide >> 32;
+    const uint64_t v = (uint64_t) ((~(a ^ b) & (a ^ r)) >> 31);
+    *rr = (int64_t) (int32_t) r;
+    *rf = (int64_t) ((n << 31) | (z << 30) | (c << 29) | (v << 28));
+    END_INSN;
+  }
+  CASE (MIR_SUB32NZCV, 4) {
+    int64_t *rr = get_iop (bp, ops);
+    int64_t *rf = get_iop (bp, ops + 1);
+    const uint32_t a = (uint32_t) *get_iop (bp, ops + 2);
+    const uint32_t b = (uint32_t) *get_iop (bp, ops + 3);
+    const uint32_t r = a - b;
+    const uint64_t n = (uint64_t) (r >> 31);
+    const uint64_t z = r == 0;
+    const uint64_t c = a >= b; /* native AArch64 no-borrow polarity */
+    const uint64_t v = (uint64_t) (((a ^ b) & (a ^ r)) >> 31);
+    *rr = (int64_t) (int32_t) r;
+    *rf = (int64_t) ((n << 31) | (z << 30) | (c << 29) | (v << 28));
+    END_INSN;
+  }
+#define PSTATE_ADD_CASE(code, type, shift)                                         \
+  CASE (code, 4) {                                                                 \
+    int64_t *rr = get_iop (bp, ops);                                               \
+    int64_t *rf = get_iop (bp, ops + 1);                                           \
+    const uint32_t a0 = (uint32_t) *get_iop (bp, ops + 2);                         \
+    const uint32_t b0 = (uint32_t) *get_iop (bp, ops + 3);                         \
+    const uint32_t a = a0 << (shift), b = b0 << (shift);                           \
+    const uint64_t wide = (uint64_t) a + b;                                        \
+    const uint32_t raw = (uint32_t) wide;                                          \
+    const uint32_t r = raw >> (shift);                                             \
+    const uint64_t n = (uint64_t) (raw >> 31), z = (type) r == 0, c = wide >> 32;  \
+    const uint64_t v = (uint64_t) ((~(a ^ b) & (a ^ raw)) >> 31);                  \
+    *rr = (int64_t) (type) r;                                                      \
+    *rf = (int64_t) ((n << 31) | (z << 30) | (c << 29) | (v << 28));               \
+    END_INSN;                                                                      \
+  }
+  PSTATE_ADD_CASE (MIR_ADD8PSTATE, uint8_t, 24)
+  PSTATE_ADD_CASE (MIR_ADD16PSTATE, uint16_t, 16)
+  PSTATE_ADD_CASE (MIR_ADD32PSTATE, int32_t, 0)
+#undef PSTATE_ADD_CASE
+  /* C is ARM's no-borrow bit. */
+  CASE (MIR_SUB8PSTATE, 4) {
+    int64_t *rr = get_iop (bp, ops), *rf = get_iop (bp, ops + 1);
+    const uint8_t a0 = (uint8_t) *get_iop (bp, ops + 2), b0 = (uint8_t) *get_iop (bp, ops + 3);
+    const uint32_t a = (uint32_t) a0 << 24, b = (uint32_t) b0 << 24, raw = a - b;
+    const uint8_t r = (uint8_t) (raw >> 24);
+    const uint64_t n = raw >> 31, z = r == 0, c = a0 >= b0;
+    const uint64_t v = ((a ^ b) & (a ^ raw)) >> 31;
+    *rr = r; *rf = (int64_t) ((n << 31) | (z << 30) | (c << 29) | (v << 28));
+    END_INSN;
+  }
+  CASE (MIR_SUB16PSTATE, 4) {
+    int64_t *rr = get_iop (bp, ops), *rf = get_iop (bp, ops + 1);
+    const uint16_t a0 = (uint16_t) *get_iop (bp, ops + 2), b0 = (uint16_t) *get_iop (bp, ops + 3);
+    const uint32_t a = (uint32_t) a0 << 16, b = (uint32_t) b0 << 16, raw = a - b;
+    const uint16_t r = (uint16_t) (raw >> 16);
+    const uint64_t n = raw >> 31, z = r == 0, c = a0 >= b0;
+    const uint64_t v = ((a ^ b) & (a ^ raw)) >> 31;
+    *rr = r; *rf = (int64_t) ((n << 31) | (z << 30) | (c << 29) | (v << 28));
+    END_INSN;
+  }
+  CASE (MIR_SUB32PSTATE, 4) {
+    int64_t *rr = get_iop (bp, ops);
+    int64_t *rf = get_iop (bp, ops + 1);
+    const uint32_t a = (uint32_t) *get_iop (bp, ops + 2);
+    const uint32_t b = (uint32_t) *get_iop (bp, ops + 3);
+    const uint32_t r = a - b;
+    const uint64_t n = (uint64_t) (r >> 31), z = r == 0, c = a >= b;
+    const uint64_t v = (uint64_t) (((a ^ b) & (a ^ r)) >> 31);
+    *rr = (int64_t) (int32_t) r;
+    *rf = (int64_t) ((n << 31) | (z << 30) | (c << 29) | (v << 28));
+    END_INSN;
+  }
+#define PSTATE_STEP_CASE(code, step, carry_shift)                                  \
+  CASE (code, 4) {                                                                 \
+    int64_t *rr = get_iop (bp, ops);                                               \
+    int64_t *rf = get_iop (bp, ops + 1);                                           \
+    const uint32_t a = (uint32_t) *get_iop (bp, ops + 2);                          \
+    const uint64_t c = ((uint64_t) *get_iop (bp, ops + 3) >> (carry_shift)) & 1;   \
+    const uint32_t r = a + (uint32_t) (step);                                      \
+    const uint64_t n = (uint64_t) (r >> 31), z = r == 0;                           \
+    const uint64_t v = (step) > 0 ? a == 0x7fffffffu : a == 0x80000000u;           \
+    *rr = (int64_t) (int32_t) r;                                                   \
+    *rf = (int64_t) ((n << 31) | (z << 30) | (c << 29) | (v << 28));               \
+    END_INSN;                                                                      \
+  }
+  PSTATE_STEP_CASE (MIR_INC32PSTATEC0, 1, 0)
+  PSTATE_STEP_CASE (MIR_INC32PSTATEC29, 1, 29)
+  PSTATE_STEP_CASE (MIR_DEC32PSTATEC0, -1, 0)
+  PSTATE_STEP_CASE (MIR_DEC32PSTATEC29, -1, 29)
+#undef PSTATE_STEP_CASE
+#define PSTATE_LOGIC_CASE(code, type, op)                                          \
+  CASE (code, 4) {                                                                 \
+    int64_t *rr = get_iop (bp, ops);                                               \
+    int64_t *rf = get_iop (bp, ops + 1);                                           \
+    const type r = (type) *get_iop (bp, ops + 2) op (type) *get_iop (bp, ops + 3); \
+    const unsigned bits = sizeof (type) * 8;                                       \
+    const uint64_t n = (uint64_t) (r >> (bits - 1)), z = r == 0;                   \
+    *rr = (int64_t) r;                                                             \
+    *rf = (int64_t) ((n << 31) | (z << 30));                                       \
+    END_INSN;                                                                      \
+  }
+  PSTATE_LOGIC_CASE (MIR_AND8PSTATE, uint8_t, &)
+  PSTATE_LOGIC_CASE (MIR_AND16PSTATE, uint16_t, &)
+  PSTATE_LOGIC_CASE (MIR_AND32PSTATE, uint32_t, &)
+  PSTATE_LOGIC_CASE (MIR_OR8PSTATE, uint8_t, |)
+  PSTATE_LOGIC_CASE (MIR_OR16PSTATE, uint16_t, |)
+  PSTATE_LOGIC_CASE (MIR_OR32PSTATE, uint32_t, |)
+  PSTATE_LOGIC_CASE (MIR_XOR8PSTATE, uint8_t, ^)
+  PSTATE_LOGIC_CASE (MIR_XOR16PSTATE, uint16_t, ^)
+  PSTATE_LOGIC_CASE (MIR_XOR32PSTATE, uint32_t, ^)
+#undef PSTATE_LOGIC_CASE
+  CASE (MIR_MMX_PADDUSW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++) {
+      uint32_t v = (uint16_t) (a >> (n * 16)) + (uint16_t) (b >> (n * 16));
+      if (v > 0xffff) v = 0xffff;
+      r |= (uint64_t) v << (n * 16);
+    }
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PADDW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++)
+      r |= (uint64_t) (uint16_t) ((uint16_t) (a >> (n * 16))
+                                  + (uint16_t) (b >> (n * 16))) << (n * 16);
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PADDD, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = (uint32_t) a + (uint32_t) b
+                         | (uint64_t) ((uint32_t) (a >> 32) + (uint32_t) (b >> 32)) << 32;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PMULHW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++) {
+      const int32_t v = (int16_t) (a >> (n * 16)) * (int16_t) (b >> (n * 16));
+      r |= (uint64_t) (uint16_t) (v >> 16) << (n * 16);
+    }
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PMADDWD, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    int32_t lane[4];
+    for (unsigned n = 0; n < 4; n++)
+      lane[n] = (int16_t) (a >> (n * 16)) * (int16_t) (b >> (n * 16));
+    *get_uop (bp, ops) = ((uint32_t) lane[0] + (uint32_t) lane[1])
+                         | (uint64_t) ((uint32_t) lane[2] + (uint32_t) lane[3]) << 32;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PUNPCKLWD, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = (uint16_t) a | (uint64_t) (uint16_t) b << 16
+                         | (uint64_t) (uint16_t) (a >> 16) << 32
+                         | (uint64_t) (uint16_t) (b >> 16) << 48;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PUNPCKLDQ, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = (uint32_t) a | (uint64_t) (uint32_t) b << 32;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PAND, 3) {
+    *get_uop (bp, ops) = *get_uop (bp, ops + 1) & *get_uop (bp, ops + 2);
+    END_INSN;
+  }
+  CASE (MIR_MMX_PADDSSW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++) {
+      const int32_t v = (int16_t) (a >> (n * 16)) + (int16_t) (b >> (n * 16));
+      const int16_t q = v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t) v;
+      r |= (uint64_t) (uint16_t) q << (n * 16);
+    }
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PACKSSDW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    const uint64_t v[4] = {(uint32_t) a, (uint32_t) (a >> 32),
+                           (uint32_t) b, (uint32_t) (b >> 32)};
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++) {
+      const int64_t s = (int32_t) v[n];
+      const int16_t q = s > 32767 ? 32767 : s < -32768 ? -32768 : (int16_t) s;
+      r |= (uint64_t) (uint16_t) q << (n * 16);
+    }
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PUNPCKLBW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++)
+      r |= (uint64_t) (uint8_t) (a >> (n * 8)) << (n * 16)
+           | (uint64_t) (uint8_t) (b >> (n * 8)) << (n * 16 + 8);
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PUNPCKHBW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++)
+      r |= (uint64_t) (uint8_t) (a >> ((n + 4) * 8)) << (n * 16)
+           | (uint64_t) (uint8_t) (b >> ((n + 4) * 8)) << (n * 16 + 8);
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PUNPCKHWD, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = (uint16_t) (a >> 32)
+                         | (uint64_t) (uint16_t) (b >> 32) << 16
+                         | (uint64_t) (uint16_t) (a >> 48) << 32
+                         | (uint64_t) (uint16_t) (b >> 48) << 48;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PUNPCKHDQ, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = (uint32_t) (a >> 32) | (uint64_t) (uint32_t) (b >> 32) << 32;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PACKSSWB, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 8; n++) {
+      const uint64_t src = n < 4 ? a : b;
+      const int32_t v = (int16_t) (src >> ((n & 3) * 16));
+      const int8_t q = v > 127 ? 127 : v < -128 ? -128 : (int8_t) v;
+      r |= (uint64_t) (uint8_t) q << (n * 8);
+    }
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PACKUSWB, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 8; n++) {
+      const uint64_t src = n < 4 ? a : b;
+      const int32_t v = (int16_t) (src >> ((n & 3) * 16));
+      const uint8_t q = v > 255 ? 255 : v < 0 ? 0 : (uint8_t) v;
+      r |= (uint64_t) q << (n * 8);
+    }
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+#define MMX_COMPARE_CASE(CODE, TYPE, UTYPE, COUNT, EXPR)                         \
+  CASE (CODE, 3) {                                                              \
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);      \
+    uint64_t r = 0;                                                             \
+    for (unsigned n = 0; n < COUNT; n++) {                                      \
+      const TYPE av = (TYPE) (a >> (n * sizeof (TYPE) * 8));                    \
+      const TYPE bv = (TYPE) (b >> (n * sizeof (TYPE) * 8));                    \
+      const TYPE q = (EXPR) ? (TYPE) ~(TYPE) 0 : 0;                             \
+      r |= (uint64_t) (UTYPE) q << (n * sizeof (TYPE) * 8);                    \
+    }                                                                           \
+    *get_uop (bp, ops) = r;                                                     \
+    END_INSN;                                                                   \
+  }
+  MMX_COMPARE_CASE (MIR_MMX_PCMPGTB, int8_t, uint8_t, 8, av > bv)
+  MMX_COMPARE_CASE (MIR_MMX_PCMPGTW, int16_t, uint16_t, 4, av > bv)
+  MMX_COMPARE_CASE (MIR_MMX_PCMPGTD, int32_t, uint32_t, 2, av > bv)
+#undef MMX_COMPARE_CASE
+#define MMX_EQUAL_CASE(CODE, TYPE, COUNT)                                        \
+  CASE (CODE, 3) {                                                              \
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);      \
+    uint64_t r = 0;                                                             \
+    for (unsigned n = 0; n < COUNT; n++) {                                      \
+      const TYPE av = (TYPE) (a >> (n * sizeof (TYPE) * 8));                    \
+      const TYPE bv = (TYPE) (b >> (n * sizeof (TYPE) * 8));                    \
+      const TYPE q = av == bv ? (TYPE) ~(TYPE) 0 : 0;                           \
+      r |= (uint64_t) q << (n * sizeof (TYPE) * 8);                             \
+    }                                                                           \
+    *get_uop (bp, ops) = r;                                                     \
+    END_INSN;                                                                   \
+  }
+  MMX_EQUAL_CASE (MIR_MMX_PCMPEQB, uint8_t, 8)
+  MMX_EQUAL_CASE (MIR_MMX_PCMPEQW, uint16_t, 4)
+  MMX_EQUAL_CASE (MIR_MMX_PCMPEQD, uint32_t, 2)
+#undef MMX_EQUAL_CASE
+  CASE (MIR_MMX_PMULLW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++)
+      r |= (uint64_t) (uint16_t) ((int16_t) (a >> (n * 16))
+                                  * (int16_t) (b >> (n * 16))) << (n * 16);
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PANDN, 3) {
+    *get_uop (bp, ops) = ~*get_uop (bp, ops + 1) & *get_uop (bp, ops + 2);
+    END_INSN;
+  }
+  CASE (MIR_MMX_POR, 3) {
+    *get_uop (bp, ops) = *get_uop (bp, ops + 1) | *get_uop (bp, ops + 2);
+    END_INSN;
+  }
+  CASE (MIR_MMX_PXOR, 3) {
+    *get_uop (bp, ops) = *get_uop (bp, ops + 1) ^ *get_uop (bp, ops + 2);
+    END_INSN;
+  }
+#define MMX_U8_SAT_CASE(CODE, EXPR)                                             \
+  CASE (CODE, 3) {                                                              \
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);      \
+    uint64_t r = 0;                                                             \
+    for (unsigned n = 0; n < 8; n++) {                                          \
+      const uint32_t av = (uint8_t) (a >> (n * 8));                             \
+      const uint32_t bv = (uint8_t) (b >> (n * 8));                             \
+      uint32_t q = (EXPR);                                                      \
+      if (q > 255) q = 255;                                                     \
+      r |= (uint64_t) (uint8_t) q << (n * 8);                                  \
+    }                                                                           \
+    *get_uop (bp, ops) = r;                                                     \
+    END_INSN;                                                                   \
+  }
+  MMX_U8_SAT_CASE (MIR_MMX_PSUBUSB, av > bv ? av - bv : 0)
+  MMX_U8_SAT_CASE (MIR_MMX_PADDUSB, av + bv)
+#undef MMX_U8_SAT_CASE
+  CASE (MIR_MMX_PSUBUSW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++) {
+      const uint32_t av = (uint16_t) (a >> (n * 16));
+      const uint32_t bv = (uint16_t) (b >> (n * 16));
+      r |= (uint64_t) (uint16_t) (av > bv ? av - bv : 0) << (n * 16);
+    }
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+#define MMX_S8_SAT_CASE(CODE, EXPR)                                             \
+  CASE (CODE, 3) {                                                              \
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);      \
+    uint64_t r = 0;                                                             \
+    for (unsigned n = 0; n < 8; n++) {                                          \
+      const int32_t av = (int8_t) (a >> (n * 8));                               \
+      const int32_t bv = (int8_t) (b >> (n * 8));                               \
+      const int32_t v = (EXPR);                                                 \
+      const int8_t q = v > 127 ? 127 : v < -128 ? -128 : (int8_t) v;           \
+      r |= (uint64_t) (uint8_t) q << (n * 8);                                  \
+    }                                                                           \
+    *get_uop (bp, ops) = r;                                                     \
+    END_INSN;                                                                   \
+  }
+  MMX_S8_SAT_CASE (MIR_MMX_PSUBSB, av - bv)
+  MMX_S8_SAT_CASE (MIR_MMX_PADDSB, av + bv)
+#undef MMX_S8_SAT_CASE
+  CASE (MIR_MMX_PSUBSW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t r = 0;
+    for (unsigned n = 0; n < 4; n++) {
+      const int32_t v = (int16_t) (a >> (n * 16)) - (int16_t) (b >> (n * 16));
+      const int16_t q = v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t) v;
+      r |= (uint64_t) (uint16_t) q << (n * 16);
+    }
+    *get_uop (bp, ops) = r;
+    END_INSN;
+  }
+#define MMX_WRAP_CASE(CODE, TYPE, COUNT, OP)                                    \
+  CASE (CODE, 3) {                                                              \
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);      \
+    uint64_t r = 0;                                                             \
+    for (unsigned n = 0; n < COUNT; n++) {                                      \
+      const TYPE av = (TYPE) (a >> (n * sizeof (TYPE) * 8));                    \
+      const TYPE bv = (TYPE) (b >> (n * sizeof (TYPE) * 8));                    \
+      r |= (uint64_t) (TYPE) (av OP bv) << (n * sizeof (TYPE) * 8);             \
+    }                                                                           \
+    *get_uop (bp, ops) = r;                                                     \
+    END_INSN;                                                                   \
+  }
+  MMX_WRAP_CASE (MIR_MMX_PSUBB, uint8_t, 8, -)
+  MMX_WRAP_CASE (MIR_MMX_PSUBW, uint16_t, 4, -)
+  MMX_WRAP_CASE (MIR_MMX_PSUBD, uint32_t, 2, -)
+  MMX_WRAP_CASE (MIR_MMX_PADDB, uint8_t, 8, +)
+#undef MMX_WRAP_CASE
+#define MMX_WORD_SHIFT_CASE(CODE, EXPR)                                          \
+  CASE (CODE, 3) {                                                              \
+    const uint64_t a = *get_uop (bp, ops + 1);                                  \
+    const uint32_t count = (uint32_t) *get_uop (bp, ops + 2);                    \
+    uint64_t r = 0;                                                             \
+    for (unsigned n = 0; n < 4; n++) {                                          \
+      const uint16_t v = (uint16_t) (a >> (n * 16));                            \
+      const uint16_t q = (EXPR);                                                \
+      r |= (uint64_t) q << (n * 16);                                            \
+    }                                                                           \
+    *get_uop (bp, ops) = r;                                                     \
+    END_INSN;                                                                   \
+  }
+  MMX_WORD_SHIFT_CASE (MIR_MMX_PSRLW, count > 15 ? 0 : (uint16_t) (v >> count))
+  MMX_WORD_SHIFT_CASE (MIR_MMX_PSRAW,
+                       (uint16_t) (count > 15 ? ((int16_t) v < 0 ? -1 : 0)
+                                               : (int16_t) v >> count))
+  MMX_WORD_SHIFT_CASE (MIR_MMX_PSLLW,
+                       count > 15 ? 0 : (uint16_t) (v << count))
+  MMX_WORD_SHIFT_CASE (MIR_MMX_VPSRLW, count > 15 ? 0 : (uint16_t) (v >> count))
+  MMX_WORD_SHIFT_CASE (MIR_MMX_VPSRAW,
+                       (uint16_t) (count > 15 ? ((int16_t) v < 0 ? -1 : 0)
+                                               : (int16_t) v >> count))
+  MMX_WORD_SHIFT_CASE (MIR_MMX_VPSLLW,
+                       count > 15 ? 0 : (uint16_t) (v << count))
+#undef MMX_WORD_SHIFT_CASE
+#define MMX_DWORD_SHIFT_CASE(CODE, EXPR)                                         \
+  CASE (CODE, 3) {                                                              \
+    const uint64_t a = *get_uop (bp, ops + 1);                                  \
+    const uint32_t count = (uint32_t) *get_uop (bp, ops + 2);                    \
+    uint64_t r = 0;                                                             \
+    for (unsigned n = 0; n < 2; n++) {                                          \
+      const uint32_t v = (uint32_t) (a >> (n * 32));                            \
+      const uint32_t q = (EXPR);                                                \
+      r |= (uint64_t) q << (n * 32);                                            \
+    }                                                                           \
+    *get_uop (bp, ops) = r;                                                     \
+    END_INSN;                                                                   \
+  }
+  MMX_DWORD_SHIFT_CASE (MIR_MMX_PSRLD, count > 31 ? 0 : v >> count)
+  MMX_DWORD_SHIFT_CASE (MIR_MMX_PSRAD,
+                        (uint32_t) (count > 31 ? ((int32_t) v < 0 ? -1 : 0)
+                                               : (int32_t) v >> count))
+  MMX_DWORD_SHIFT_CASE (MIR_MMX_PSLLD, count > 31 ? 0 : v << count)
+  MMX_DWORD_SHIFT_CASE (MIR_MMX_VPSRLD, count > 31 ? 0 : v >> count)
+  MMX_DWORD_SHIFT_CASE (MIR_MMX_VPSRAD,
+                        (uint32_t) (count > 31 ? ((int32_t) v < 0 ? -1 : 0)
+                                               : (int32_t) v >> count))
+  MMX_DWORD_SHIFT_CASE (MIR_MMX_VPSLLD, count > 31 ? 0 : v << count)
+#undef MMX_DWORD_SHIFT_CASE
+  CASE (MIR_MMX_PSRLQ, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1);
+    const uint32_t count = (uint32_t) *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = count > 63 ? 0 : a >> count;
+    END_INSN;
+  }
+  CASE (MIR_MMX_PSLLQ, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1);
+    const uint32_t count = (uint32_t) *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = count > 63 ? 0 : a << count;
+    END_INSN;
+  }
+  CASE (MIR_MMX_VPSRLQ, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1);
+    const uint32_t count = (uint32_t) *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = count > 63 ? 0 : a >> count;
+    END_INSN;
+  }
+  CASE (MIR_MMX_VPSLLQ, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1);
+    const uint32_t count = (uint32_t) *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = count > 63 ? 0 : a << count;
+    END_INSN;
+  }
+#define MMX_KATMAI_CASE(CODE, TYPE, EXPR)                                        \
+  CASE (CODE, 3) {                                                             \
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);      \
+    uint64_t result = 0;                                                       \
+    for (unsigned n = 0; n < 8 / sizeof (TYPE); ++n) {                         \
+      const int64_t av = (TYPE) (a >> (n * sizeof (TYPE) * 8));                 \
+      const int64_t bv = (TYPE) (b >> (n * sizeof (TYPE) * 8));                 \
+      const uint64_t mask = (UINT64_C (1) << (sizeof (TYPE) * 8)) - 1;          \
+      result |= ((uint64_t) (EXPR) & mask) << (n * sizeof (TYPE) * 8);          \
+    }                                                                         \
+    *get_uop (bp, ops) = result;                                               \
+    END_INSN;                                                                 \
+  }
+  MMX_KATMAI_CASE (MIR_MMX_PMINUB, uint8_t, av < bv ? av : bv)
+  MMX_KATMAI_CASE (MIR_MMX_PMAXUB, uint8_t, av > bv ? av : bv)
+  MMX_KATMAI_CASE (MIR_MMX_PAVGB, uint8_t, (av + bv + 1) >> 1)
+  MMX_KATMAI_CASE (MIR_MMX_PAVGW, uint16_t, (av + bv + 1) >> 1)
+  MMX_KATMAI_CASE (MIR_MMX_PMULHUW, uint16_t, (av * bv) >> 16)
+  MMX_KATMAI_CASE (MIR_MMX_PMINSW, int16_t, av < bv ? av : bv)
+  MMX_KATMAI_CASE (MIR_MMX_PMAXSW, int16_t, av > bv ? av : bv)
+#undef MMX_KATMAI_CASE
+  CASE (MIR_MMX_PSADBW, 3) {
+    const uint64_t a = *get_uop (bp, ops + 1), b = *get_uop (bp, ops + 2);
+    uint64_t result = 0;
+    for (unsigned n = 0; n < 8; ++n) {
+      const int av = (uint8_t) (a >> (n * 8)), bv = (uint8_t) (b >> (n * 8));
+      result += av < bv ? bv - av : av - bv;
+    }
+    *get_uop (bp, ops) = result;
+    END_INSN;
+  }
+#define F32_CONTROLLED_CASE(code, expression, integral)                         \
+  CASE (code, 4) {                                                              \
+    union { uint32_t u; float f; } av, bv, result;                               \
+    av.u = (uint32_t) *get_uop (bp, ops + 1);                                    \
+    bv.u = (uint32_t) *get_uop (bp, ops + 2);                                    \
+    fenv_t saved; feholdexcept (&saved);                                        \
+    const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};    \
+    fesetround (modes[(*get_uop (bp, ops + 3) >> 13) & 3]);                      \
+    volatile float a = av.f, b = bv.f; (void) b;                               \
+    if (integral) {                                                            \
+      const float v = (expression);                                            \
+      if (!isfinite (v) || v < -2147483648.0f || v >= 2147483648.0f) {           \
+        result.u = 0x80000000u; feraiseexcept (FE_INVALID);                     \
+      } else result.u = (uint32_t) (int32_t) v;                                 \
+    } else result.f = (expression);                                            \
+    if (integral && isfinite (a) && (float) (int32_t) result.u != a) feraiseexcept (FE_INEXACT); \
+    const int raised = fetestexcept (FE_ALL_EXCEPT);                            \
+    const uint32_t flags = ((raised & FE_INVALID) ? 1 : 0)                      \
+      | ((raised & FE_DIVBYZERO) ? 4 : 0) | ((raised & FE_OVERFLOW) ? 8 : 0)     \
+      | ((raised & FE_UNDERFLOW) ? 16 : 0) | ((raised & FE_INEXACT) ? 32 : 0);   \
+    fesetenv (&saved);                                                         \
+    *get_uop (bp, ops) = result.u | ((uint64_t) flags << 32);                     \
+    END_INSN;                                                                  \
+  }
+  F32_CONTROLLED_CASE (MIR_F32ADD, a + b, 0)
+  F32_CONTROLLED_CASE (MIR_F32SUB, a - b, 0)
+  F32_CONTROLLED_CASE (MIR_F32MUL, a * b, 0)
+  F32_CONTROLLED_CASE (MIR_F32DIV, a / b, 0)
+  F32_CONTROLLED_CASE (MIR_F32SQRT, sqrtf (a), 0)
+  F32_CONTROLLED_CASE (MIR_I32TOF32, (float) (int32_t) av.u, 0)
+  F32_CONTROLLED_CASE (MIR_F32TOI32, rintf (a), 1)
+  F32_CONTROLLED_CASE (MIR_F32TOI32Z, rintf (truncf (a)), 1)
+#undef F32_CONTROLLED_CASE
+#define F32X4_CONTROLLED_CASE(code, unary, expression)                                \
+  CASE (code, ((unary) ? 6 : 8)) {                                              \
+    const uint64_t inputs[4] = {*get_uop (bp, ops + 3), *get_uop (bp, ops + 4), \
+      (unary) ? 0 : *get_uop (bp, ops + 5), (unary) ? 0 : *get_uop (bp, ops + 6)}; \
+    const unsigned rc = (*get_uop (bp, ops + ((unary) ? 5 : 7)) >> 13) & 3;   \
+    uint64_t results[2] = {0, 0};                                             \
+    fenv_t saved; fegetenv (&saved); fesetenv (FE_DFL_ENV);                     \
+    const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};  \
+    fesetround (modes[rc]);                                                   \
+    for (unsigned n = 0; n < 4; ++n) {                                        \
+      union { uint32_t u; float f; } av, bv, result;                           \
+      av.u = (uint32_t) (inputs[n / 2] >> ((n & 1) * 32));                    \
+      bv.u = (uint32_t) (inputs[2 + n / 2] >> ((n & 1) * 32));                \
+      volatile float a = av.f, b = bv.f; (void) b;                         \
+      result.f = (expression);                                              \
+      results[n / 2] |= (uint64_t) result.u << ((n & 1) * 32);               \
+    }                                                                        \
+    const int raised = fetestexcept (FE_ALL_EXCEPT);                          \
+    const uint32_t flags = ((raised & FE_INVALID) ? 1 : 0)                    \
+      | ((raised & FE_DIVBYZERO) ? 4 : 0) | ((raised & FE_OVERFLOW) ? 8 : 0)   \
+      | ((raised & FE_UNDERFLOW) ? 16 : 0) | ((raised & FE_INEXACT) ? 32 : 0); \
+    fesetenv (&saved);                                                       \
+    *get_uop (bp, ops) = results[0];                                          \
+    *get_uop (bp, ops + 1) = results[1];                                      \
+    *get_uop (bp, ops + 2) = flags;                                           \
+    END_INSN;                                                                \
+  }
+  F32X4_CONTROLLED_CASE (MIR_F32X4ADD, 0, a + b)
+  F32X4_CONTROLLED_CASE (MIR_F32X4MUL, 0, a * b)
+  F32X4_CONTROLLED_CASE (MIR_F32X4SUB, 0, a - b)
+  F32X4_CONTROLLED_CASE (MIR_F32X4DIV, 0, a / b)
+  F32X4_CONTROLLED_CASE (MIR_F32X4SQRT, 1, sqrtf (a))
+  F32X4_CONTROLLED_CASE (MIR_F32X4RCP, 1, 1.0f / a)
+  F32X4_CONTROLLED_CASE (MIR_F32X4RSQRT, 1, 1.0f / sqrtf (a))
+#undef F32X4_CONTROLLED_CASE
+  CASE (MIR_I32X2TOF32, 4) {
+    const uint64_t input = *get_uop (bp, ops + 2);
+    const unsigned rc = (*get_uop (bp, ops + 3) >> 13) & 3;
+    uint64_t bits = 0;
+    fenv_t saved; fegetenv (&saved); fesetenv (FE_DFL_ENV);
+    const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    fesetround (modes[rc]);
+    for (unsigned n = 0; n < 2; ++n) {
+      volatile int32_t value = (int32_t) (uint32_t) (input >> (n * 32));
+      union { uint32_t u; float f; } result;
+      result.f = (float) value;
+      bits |= (uint64_t) result.u << (n * 32);
+    }
+    /* Signed int32 inputs can only raise precision, and never overflow F32. */
+    const uint64_t flags = fetestexcept (FE_INEXACT) ? 32 : 0;
+    fesetenv (&saved);
+    *get_uop (bp, ops) = bits;
+    *get_uop (bp, ops + 1) = flags;
+    END_INSN;
+  }
+  CASE (MIR_SFENCE, 0) {
+#if defined(__aarch64__)
+    __asm__ volatile ("dmb ishst" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile ("sfence" ::: "memory");
+#else
+    __sync_synchronize ();
+#endif
+    END_INSN;
+  }
+  CASE (MIR_PSTATE_GET, 2) {
+    *get_iop (bp, ops) = *get_iop (bp, ops + 1);
+    END_INSN;
+  }
+  CASE (MIR_PSTATE_SET, 2) {
+    *get_iop (bp, ops) = *get_iop (bp, ops + 1);
+    END_INSN;
+  }
+  CASE (MIR_EQNEUTRAL, 3) {
+    *get_iop (bp, ops) = *get_iop (bp, ops + 1) == *get_iop (bp, ops + 2);
+    END_INSN;
+  }
+  CASE (MIR_EQSNEUTRAL, 3) {
+    *get_iop (bp, ops) = (int32_t) *get_iop (bp, ops + 1) == (int32_t) *get_iop (bp, ops + 2);
+    END_INSN;
+  }
+  CASE (MIR_FEQPSTATE, 5) {
+    const int64_t saved = *get_iop (bp, ops + 4);
+    *get_iop (bp, ops) = *get_fop (bp, ops + 2) == *get_fop (bp, ops + 3);
+    *get_iop (bp, ops + 1) = saved;
+    END_INSN;
+  }
+  CASE (MIR_DEQPSTATE, 5) {
+    const int64_t saved = *get_iop (bp, ops + 4);
+    *get_iop (bp, ops) = *get_dop (bp, ops + 2) == *get_dop (bp, ops + 3);
+    *get_iop (bp, ops + 1) = saved;
+    END_INSN;
+  }
+  CASE (MIR_FLTPSTATE, 5) {
+    const int64_t saved = *get_iop (bp, ops + 4);
+    *get_iop (bp, ops) = *get_fop (bp, ops + 2) < *get_fop (bp, ops + 3);
+    *get_iop (bp, ops + 1) = saved;
+    END_INSN;
+  }
+  CASE (MIR_DLTPSTATE, 5) {
+    const int64_t saved = *get_iop (bp, ops + 4);
+    *get_iop (bp, ops) = *get_dop (bp, ops + 2) < *get_dop (bp, ops + 3);
+    *get_iop (bp, ops + 1) = saved;
+    END_INSN;
+  }
+#define X87_COMPARE_CASE(code, mode, type, restoring)                   \
+  CASE (code, ((restoring) ? 5 : 3)) {                                 \
+    const size_t first = (restoring) ? 2 : 1;                           \
+    const type a = *get_##mode##op (bp, ops + first);                    \
+    const type b = *get_##mode##op (bp, ops + first + 1);                \
+    const uint64_t saved = (restoring) ? *get_uop (bp, ops + 4) : 0;     \
+    *get_uop (bp, ops) = a == b ? 0x40 : a < b ? 1 : 0;                \
+    if (restoring) *get_uop (bp, ops + 1) = saved;                       \
+    END_INSN;                                                         \
+  }
+  X87_COMPARE_CASE (MIR_FCMPX87, f, float, 0)
+  X87_COMPARE_CASE (MIR_DCMPX87, d, double, 0)
+  X87_COMPARE_CASE (MIR_FCMPX87PSTATE, f, float, 1)
+  X87_COMPARE_CASE (MIR_DCMPX87PSTATE, d, double, 1)
+#undef X87_COMPARE_CASE
+#define PSTATE_BOOL_CASE(code, expr)                 \
+  CASE (code, 2) {                                   \
+    const uint64_t f = (uint64_t) *get_iop (bp, ops + 1); \
+    *get_iop (bp, ops) = (expr) ? 1 : 0;             \
+    END_INSN;                                        \
+  }
+  PSTATE_BOOL_CASE (MIR_PSTATE_O,  (f >> 28) & 1)
+  PSTATE_BOOL_CASE (MIR_PSTATE_C,  (f >> 29) & 1)
+  PSTATE_BOOL_CASE (MIR_PSTATE_NC, !((f >> 29) & 1))
+  PSTATE_BOOL_CASE (MIR_PSTATE_Z,  (f >> 30) & 1)
+  PSTATE_BOOL_CASE (MIR_PSTATE_S,  (f >> 31) & 1)
+  PSTATE_BOOL_CASE (MIR_PSTATE_L,  ((f >> 31) ^ (f >> 28)) & 1)
+  PSTATE_BOOL_CASE (MIR_PSTATE_LE, (((f >> 30) & 1) | (((f >> 31) ^ (f >> 28)) & 1)))
+  PSTATE_BOOL_CASE (MIR_PSTATE_LS, (!((f >> 29) & 1) || ((f >> 30) & 1)))
+#undef PSTATE_BOOL_CASE
+#define PSTATE_BRANCH_CASE(opcode, expr)                       \
+  CASE (opcode, 2) {                                           \
+    const uint64_t f = (uint64_t) *get_iop (bp, ops + 1);      \
+    if (expr) pc = code + get_i (ops);                         \
+    END_INSN;                                                  \
+  }
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BVS, (f >> 28) & 1)
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BVC, !((f >> 28) & 1))
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BCS, (f >> 29) & 1)
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BCC, !((f >> 29) & 1))
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BEQ, (f >> 30) & 1)
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BNE, !((f >> 30) & 1))
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BLS, (!((f >> 29) & 1) || ((f >> 30) & 1)))
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BHI, ((f >> 29) & 1) && !((f >> 30) & 1))
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BMI, (f >> 31) & 1)
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BPL, !((f >> 31) & 1))
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BLT, ((f >> 31) ^ (f >> 28)) & 1)
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BGE, !(((f >> 31) ^ (f >> 28)) & 1))
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BLE, (((f >> 30) & 1) || (((f >> 31) ^ (f >> 28)) & 1)))
+  PSTATE_BRANCH_CASE (MIR_PSTATE_BGT, !((f >> 30) & 1) && !(((f >> 31) ^ (f >> 28)) & 1))
+#undef PSTATE_BRANCH_CASE
+#define NZCV_BRANCH_CASE(opcode, expr)                         \
+  CASE (opcode, 2) {                                           \
+    const uint64_t f = (uint64_t) *get_iop (bp, ops + 1);      \
+    if (expr) pc = code + get_i (ops);                         \
+    END_INSN;                                                  \
+  }
+  NZCV_BRANCH_CASE (MIR_NZCV_BVS, (f >> 28) & 1)
+  NZCV_BRANCH_CASE (MIR_NZCV_BVC, !((f >> 28) & 1))
+  NZCV_BRANCH_CASE (MIR_NZCV_BCS, (f >> 29) & 1)
+  NZCV_BRANCH_CASE (MIR_NZCV_BCC, !((f >> 29) & 1))
+  NZCV_BRANCH_CASE (MIR_NZCV_BEQ, (f >> 30) & 1)
+  NZCV_BRANCH_CASE (MIR_NZCV_BNE, !((f >> 30) & 1))
+  NZCV_BRANCH_CASE (MIR_NZCV_BMI, (f >> 31) & 1)
+  NZCV_BRANCH_CASE (MIR_NZCV_BPL, !((f >> 31) & 1))
+#undef NZCV_BRANCH_CASE
+
+#define BFI8_CASE(code, shift)                                                    \
+  CASE (code, 3) {                                                               \
+    int64_t *r = get_iop (bp, ops);                                              \
+    uint64_t base = (uint64_t) *get_iop (bp, ops + 1);                           \
+    uint64_t src = (uint64_t) *get_iop (bp, ops + 2);                            \
+    const uint64_t mask = UINT64_C (0xff) << shift;                              \
+    *r = (int64_t) ((base & ~mask) | ((src & UINT64_C (0xff)) << shift));         \
+    END_INSN;                                                                    \
+  }
+  BFI8_CASE (MIR_BFI8_0, 0);
+  BFI8_CASE (MIR_BFI8_8, 8);
+  BFI8_CASE (MIR_BFI8_16, 16);
+  BFI8_CASE (MIR_BFI8_24, 24);
+  BFI8_CASE (MIR_BFI8_32, 32);
+#undef BFI8_CASE
+  CASE (MIR_BFI16_0, 3) {
+    const uint64_t base = *get_uop (bp, ops + 1), src = *get_uop (bp, ops + 2);
+    *get_uop (bp, ops) = (base & ~UINT64_C (0xffff)) | (src & UINT64_C (0xffff));
+    END_INSN;
+  }
 
   SCASE (MIR_EQ, 3, ICMP (==));
   SCASE (MIR_EQS, 3, ICMPS (==));
@@ -1677,6 +2597,277 @@ common_addr:;
   SCASE (IC_STF, 2, ST (fop, float, float));
   SCASE (IC_STD, 2, ST (dop, double, double));
   SCASE (IC_STLD, 2, ST (ldop, long double, long double));
+
+  CASE (IC_LDV128, 2) {
+    v128_t v;
+    memcpy (&v, (void *) get_mem_addr (bp, ops + 1), sizeof (v));
+    set_v128 (bp, ops, v);
+    END_INSN;
+  }
+  CASE (IC_STV128, 2) {
+    v128_t v = get_v128 (bp, ops);
+    memcpy ((void *) get_mem_addr (bp, ops + 1), &v, sizeof (v));
+    END_INSN;
+  }
+  CASE (MIR_VMOV, 2) {
+    set_v128 (bp, ops, get_v128 (bp, ops + 1));
+    END_INSN;
+  }
+  CASE (MIR_VZERO, 1) {
+    v128_t d = {{0, 0}};
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VDUP32, 2) {
+    v128_t d = {{0, 0}};
+    uint32_t x = (uint32_t) bp[get_i (ops + 1)].u;
+    for (int k = 0; k < 4; k++) d.u[k] = x;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+#define V128_LANES(code, nops, body)                                    \
+  CASE (code, nops) {                                                   \
+    v128_t a = get_v128 (bp, ops + 1), d = {{0, 0}};                    \
+    v128_t b = nops > 2 ? get_v128 (bp, ops + 2) : a;                   \
+    for (int k = 0; k < 4; k++) {                                       \
+      body;                                                             \
+    }                                                                   \
+    (void) b;                                                           \
+    set_v128 (bp, ops, d);                                              \
+    END_INSN;                                                           \
+  }
+  V128_LANES (MIR_VAND, 3, d.u[k] = a.u[k] & b.u[k])
+  V128_LANES (MIR_VOR, 3, d.u[k] = a.u[k] | b.u[k])
+  V128_LANES (MIR_VXOR, 3, d.u[k] = a.u[k] ^ b.u[k])
+  V128_LANES (MIR_VANDN, 3, d.u[k] = ~a.u[k] & b.u[k])
+  V128_LANES (MIR_VADD32, 3, d.u[k] = a.u[k] + b.u[k])
+  V128_LANES (MIR_VSUB32, 3, d.u[k] = a.u[k] - b.u[k])
+  V128_LANES (MIR_VCMEQ32, 3, d.u[k] = a.u[k] == b.u[k] ? ~0u : 0)
+  V128_LANES (MIR_VCMHI32, 3, d.u[k] = a.u[k] > b.u[k] ? ~0u : 0)
+  V128_LANES (MIR_VFADD32, 3, d.f[k] = a.f[k] + b.f[k])
+  V128_LANES (MIR_VFSUB32, 3, d.f[k] = a.f[k] - b.f[k])
+  V128_LANES (MIR_VFMUL32, 3, d.f[k] = a.f[k] * b.f[k])
+  V128_LANES (MIR_VFDIV32, 3, d.f[k] = a.f[k] / b.f[k])
+  V128_LANES (MIR_VFSQRT32, 2, d.f[k] = sqrtf (a.f[k]))
+  V128_LANES (MIR_VFCMEQ32, 3, d.u[k] = a.f[k] == b.f[k] ? ~0u : 0)
+  V128_LANES (MIR_VFCMGT32, 3, d.u[k] = a.f[k] > b.f[k] ? ~0u : 0)
+  V128_LANES (MIR_VFCMGE32, 3, d.u[k] = a.f[k] >= b.f[k] ? ~0u : 0)
+  V128_LANES (MIR_VSCVTF32, 2, d.f[k] = (float) a.s[k])
+  V128_LANES (MIR_VFRINTX32, 2, d.f[k] = v128_rint (a.f[k]))
+  V128_LANES (MIR_VFRINTZ32, 2, d.f[k] = v128_trunc (a.f[k]))
+  V128_LANES (MIR_VFCVTZS32, 2, d.s[k] = v128_f2i_trunc (a.f[k]))
+#undef V128_LANES
+#define V128_SCALAR(code, expr)                                         \
+  CASE (code, 3) {                                                      \
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = a; \
+    d.f[0] = expr;                                                      \
+    set_v128 (bp, ops, d);                                              \
+    END_INSN;                                                           \
+  }
+  V128_SCALAR (MIR_VFADD32S, a.f[0] + b.f[0])
+  V128_SCALAR (MIR_VFSUB32S, a.f[0] - b.f[0])
+  V128_SCALAR (MIR_VFMUL32S, a.f[0] * b.f[0])
+  V128_SCALAR (MIR_VFDIV32S, a.f[0] / b.f[0])
+  V128_SCALAR (MIR_VFSQRT32S, sqrtf (b.f[0]))
+#undef V128_SCALAR
+  CASE (MIR_VSHL32I, 3) {
+    v128_t a = get_v128 (bp, ops + 1), d = {{0, 0}};
+    unsigned n = (unsigned) get_i (ops + 2) & 31;
+    for (int k = 0; k < 4; k++) d.u[k] = a.u[k] << n;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VUSHR32I, 3) {
+    v128_t a = get_v128 (bp, ops + 1), d = {{0, 0}};
+    unsigned n = (unsigned) get_i (ops + 2) & 31;
+    for (int k = 0; k < 4; k++) d.u[k] = a.u[k] >> n;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VUMINV32, 2) {
+    v128_t a = get_v128 (bp, ops + 1);
+    uint32_t m = a.u[0];
+    for (int k = 1; k < 4; k++)
+      if (a.u[k] < m) m = a.u[k];
+    bp[get_i (ops)].u = m;
+    END_INSN;
+  }
+  CASE (MIR_VBSL, 4) {
+    v128_t m = get_v128 (bp, ops + 1), a = get_v128 (bp, ops + 2), b = get_v128 (bp, ops + 3);
+    v128_t d = {{0, 0}};
+    for (int k = 0; k < 2; k++) d.q[k] = (m.q[k] & a.q[k]) | (~m.q[k] & b.q[k]);
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VZIP1_32, 3) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    d.u[0] = a.u[0];
+    d.u[1] = b.u[0];
+    d.u[2] = a.u[1];
+    d.u[3] = b.u[1];
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VZIP2_32, 3) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    d.u[0] = a.u[2];
+    d.u[1] = b.u[2];
+    d.u[2] = a.u[3];
+    d.u[3] = b.u[3];
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VSHUF32, 4) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    uint64_t sel = (uint64_t) get_i (ops + 3);
+    d.u[0] = a.u[sel & 3];
+    d.u[1] = a.u[(sel >> 2) & 3];
+    d.u[2] = b.u[(sel >> 4) & 3];
+    d.u[3] = b.u[(sel >> 6) & 3];
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VINSLO64, 3) {
+    v128_t d = get_v128 (bp, ops + 1);
+    d.q[0] = bp[get_i (ops + 2)].u;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VINSHI64, 3) {
+    v128_t d = get_v128 (bp, ops + 1);
+    d.q[1] = bp[get_i (ops + 2)].u;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VEXTLO64, 2) {
+    bp[get_i (ops)].u = get_v128 (bp, ops + 1).q[0];
+    END_INSN;
+  }
+  CASE (MIR_VEXTHI64, 2) {
+    bp[get_i (ops)].u = get_v128 (bp, ops + 1).q[1];
+    END_INSN;
+  }
+  CASE (MIR_VINSLOD, 3) {
+    v128_t d = get_v128 (bp, ops + 1);
+    memcpy (&d.q[0], &bp[get_i (ops + 2)].d, sizeof (double));
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VEXTLOD, 2) {
+    v128_t a = get_v128 (bp, ops + 1);
+    memcpy (&bp[get_i (ops)].d, &a.q[0], sizeof (double));
+    END_INSN;
+  }
+  CASE (MIR_VINS32, 4) {
+    v128_t d = get_v128 (bp, ops + 1);
+    d.u[get_i (ops + 3) & 3] = (uint32_t) bp[get_i (ops + 2)].u;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VEXT32, 3) {
+    bp[get_i (ops)].u = get_v128 (bp, ops + 1).u[get_i (ops + 2) & 3];
+    END_INSN;
+  }
+  CASE (MIR_VSIGNMASK32, 2) {
+    v128_t a = get_v128 (bp, ops + 1);
+    uint64_t m = 0;
+    for (int k = 0; k < 4; k++) m |= (uint64_t) (a.u[k] >> 31) << k;
+    bp[get_i (ops)].u = m;
+    END_INSN;
+  }
+  CASE (MIR_VSSHR32I, 3) {
+    v128_t a = get_v128 (bp, ops + 1), d = {{0, 0}};
+    unsigned n = (unsigned) get_i (ops + 2) & 31;
+    for (int k = 0; k < 4; k++) d.s[k] = a.s[k] >> n;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VCMGT32, 3) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    for (int k = 0; k < 4; k++) d.u[k] = a.s[k] > b.s[k] ? ~0u : 0;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VSMULL32LO, 3) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    for (int k = 0; k < 2; k++) d.q[k] = (uint64_t) ((int64_t) a.s[k] * b.s[k]);
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VSMULL32HI, 3) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    for (int k = 0; k < 2; k++) d.q[k] = (uint64_t) ((int64_t) a.s[k + 2] * b.s[k + 2]);
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VADD64, 3) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    for (int k = 0; k < 2; k++) d.q[k] = a.q[k] + b.q[k];
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VSUB64, 3) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    for (int k = 0; k < 2; k++) d.q[k] = a.q[k] - b.q[k];
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VCMGT64, 3) {
+    v128_t a = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2), d = {{0, 0}};
+    for (int k = 0; k < 2; k++) d.q[k] = (int64_t) a.q[k] > (int64_t) b.q[k] ? ~(uint64_t) 0 : 0;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VSHL64I, 3) {
+    v128_t a = get_v128 (bp, ops + 1), d = {{0, 0}};
+    unsigned n = (unsigned) get_i (ops + 2) & 63;
+    for (int k = 0; k < 2; k++) d.q[k] = a.q[k] << n;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VUSHR64I, 3) {
+    v128_t a = get_v128 (bp, ops + 1), d = {{0, 0}};
+    unsigned n = (unsigned) get_i (ops + 2) & 63;
+    for (int k = 0; k < 2; k++) d.q[k] = a.q[k] >> n;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VSSHR64I, 3) {
+    v128_t a = get_v128 (bp, ops + 1), d = {{0, 0}};
+    unsigned n = (unsigned) get_i (ops + 2) & 63;
+    for (int k = 0; k < 2; k++) d.q[k] = (uint64_t) ((int64_t) a.q[k] >> n);
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VINSV32, 4) {
+    v128_t d = get_v128 (bp, ops + 1), b = get_v128 (bp, ops + 2);
+    uint64_t sel = (uint64_t) get_i (ops + 3);
+    d.u[sel & 3] = b.u[(sel >> 2) & 3];
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VFROMI32, 2) {
+    v128_t d = {{0, 0}};
+    d.u[0] = (uint32_t) bp[get_i (ops + 1)].u;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VFROMI64, 2) {
+    v128_t d = {{0, 0}};
+    d.q[0] = bp[get_i (ops + 1)].u;
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_VMOVI32, 2) {
+    v128_t d = {{0, 0}};
+    for (int k = 0; k < 4; k++) d.u[k] = (uint32_t) get_i (ops + 1);
+    set_v128 (bp, ops, d);
+    END_INSN;
+  }
+  CASE (MIR_FPCTL, 1) {
+    bp[get_i (ops)].u = v128_fpctl ();
+    END_INSN;
+  }
   CASE (IC_MOVI, 2) {
     int64_t *r = get_iop (bp, ops), imm = get_i (ops + 1);
     *r = imm;

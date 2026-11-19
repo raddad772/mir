@@ -82,6 +82,13 @@ static void out_op2 (MIR_context_t ctx, FILE *f, MIR_op_t *ops, const char *str)
   fprintf (f, ";\n");
 }
 
+static void out_sqrt (MIR_context_t ctx, FILE *f, MIR_op_t *ops, const char *name) {
+  out_op (ctx, f, ops[0]);
+  fprintf (f, " = %s(", name);
+  out_op (ctx, f, ops[1]);
+  fprintf (f, ");\n");
+}
+
 static void out_op3 (MIR_context_t ctx, FILE *f, MIR_op_t *ops, const char *str) {
   out_op (ctx, f, ops[0]);
   fprintf (f, " = (int64_t) ");
@@ -213,6 +220,12 @@ static void out_insn (MIR_context_t ctx, FILE *f, MIR_insn_t insn) {
   case MIR_FNEG:
   case MIR_DNEG:
   case MIR_LDNEG: out_op2 (ctx, f, ops, "-"); break;
+  case MIR_FSQRT: out_sqrt (ctx, f, ops, "__builtin_sqrtf"); break;
+  case MIR_DSQRT: out_sqrt (ctx, f, ops, "__builtin_sqrt"); break;
+  case MIR_FROUNDN: out_sqrt (ctx, f, ops, "__builtin_roundevenf"); break;
+  case MIR_FROUNDM: out_sqrt (ctx, f, ops, "__builtin_floorf"); break;
+  case MIR_FROUNDP: out_sqrt (ctx, f, ops, "__builtin_ceilf"); break;
+  case MIR_FROUNDZ: out_sqrt (ctx, f, ops, "__builtin_truncf"); break;
   case MIR_ADD: out_op3 (ctx, f, ops, "+"); break;
   case MIR_SUB: out_op3 (ctx, f, ops, "-"); break;
   case MIR_MUL: out_op3 (ctx, f, ops, "*"); break;

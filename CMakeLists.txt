@@ -227,16 +227,41 @@ target_link_libraries(gen_sieve mir)
 add_test(gen-test-loop gen_loop)
 add_test(gen-test-sieve gen_sieve)
 
+add_executable (native_seam_combine "mir-tests/native-seam-combine.c")
+target_include_directories(native_seam_combine PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(native_seam_combine mir)
+add_test(gen-test-native-seam-combine native_seam_combine)
+
+add_executable (licm_loop_scope "mir-tests/licm-loop-scope.c")
+target_include_directories(licm_loop_scope PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(licm_loop_scope mir)
+add_test(gen-test-licm-loop-scope licm_loop_scope)
+
 add_executable (licm_shared_dag "mir-tests/licm-shared-dag.c")
 target_include_directories(licm_shared_dag PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(licm_shared_dag mir)
 add_test(gen-test-licm-shared-dag licm_shared_dag)
 set_tests_properties(gen-test-licm-shared-dag PROPERTIES TIMEOUT 30)
 
-add_executable (licm_loop_scope "mir-tests/licm-loop-scope.c")
-target_include_directories(licm_loop_scope PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(licm_loop_scope mir)
-add_test(gen-test-licm-loop-scope licm_loop_scope)
+add_executable (memory_liveness "mir-tests/memory-liveness.c")
+target_include_directories(memory_liveness PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(memory_liveness mir)
+add_test(gen-test-memory-liveness memory_liveness)
+
+add_executable (multi_output "mir-tests/multi-output.c")
+target_include_directories(multi_output PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(multi_output mir)
+add_test(gen-test-multi-output multi_output)
+
+add_executable (mmx_immediate_shifts "mir-tests/mmx-immediate-shifts.c")
+target_include_directories(mmx_immediate_shifts PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(mmx_immediate_shifts mir)
+add_test(gen-test-mmx-immediate-shifts mmx_immediate_shifts)
+
+add_executable (packed_f32 "mir-tests/packed-f32.c")
+target_include_directories(packed_f32 PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(packed_f32 mir)
+add_test(gen-test-packed-f32 packed_f32)
 
 # ------------------ readme example test ----------------
 

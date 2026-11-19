@@ -6,6 +6,7 @@
 #include "mir-code-alloc.h"
 
 DEF_VARR (MIR_insn_t);
+DEF_HTAB (MIR_insn_t);
 DEF_VARR (MIR_reg_t);
 DEF_VARR (MIR_op_t);
 DEF_VARR (MIR_type_t);
@@ -38,7 +39,8 @@ struct MIR_context {
   VARR (size_t) * insn_nops;          /* constant after initialization */
   VARR (MIR_proto_t) * unspec_protos; /* protos of unspec insns (set only during initialization) */
   VARR (char) * temp_string;
-  VARR (uint8_t) * temp_data, *used_label_p;
+  VARR (uint8_t) * temp_data;
+  HTAB (MIR_insn_t) * used_labels;
   HTAB (MIR_item_t) * module_item_tab;
   /* Module to keep items potentially used by all modules:  */
   struct MIR_module environment_module;
@@ -59,6 +61,8 @@ struct MIR_context {
   struct interp_ctx *interp_ctx;
   void *setjmp_addr;      /* used in interpreter to call setjmp directly not from a shim and FFI */
   void *wrapper_end_addr; /* used by generator */
+  size_t thunk_prefix_size, thunk_entry_alignment;
+  int thunk_prefix_frozen_p;
 };
 
 #define error_func ctx->error_func
@@ -67,7 +71,7 @@ struct MIR_context {
 #define insn_nops ctx->insn_nops
 #define temp_string ctx->temp_string
 #define temp_data ctx->temp_data
-#define used_label_p ctx->used_label_p
+#define used_labels ctx->used_labels
 #define module_item_tab ctx->module_item_tab
 #define environment_module ctx->environment_module
 #define curr_module ctx->curr_module
@@ -142,7 +146,7 @@ int _MIR_reserved_name_p (MIR_context_t ctx, const char *name) {
 struct insn_desc {
   MIR_insn_code_t code;
   const char *name;
-  unsigned char op_modes[5];
+  unsigned char op_modes[9];
 };
 
 #define OUT_FLAG (1 << 7)
@@ -173,11 +177,21 @@ static const struct insn_desc insn_descs[] = {
   {MIR_D2LD, "d2ld", {MIR_OP_LDOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_BOUND}},
   {MIR_LD2F, "ld2f", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_LDOUBLE, MIR_OP_BOUND}},
   {MIR_LD2D, "ld2d", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_LDOUBLE, MIR_OP_BOUND}},
+  {MIR_I2FB, "i2fb", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_I2DB, "i2db", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F2IB, "f2ib", {MIR_OP_INT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
+  {MIR_D2IB, "d2ib", {MIR_OP_INT | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_BOUND}},
   {MIR_NEG, "neg", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_NEGS, "negs", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_FNEG, "fneg", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
   {MIR_DNEG, "dneg", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_BOUND}},
   {MIR_LDNEG, "ldneg", {MIR_OP_LDOUBLE | OUT_FLAG, MIR_OP_LDOUBLE, MIR_OP_BOUND}},
+  {MIR_FSQRT, "fsqrt", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
+  {MIR_DSQRT, "dsqrt", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_BOUND}},
+  {MIR_FROUNDN, "froundn", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
+  {MIR_FROUNDM, "froundm", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
+  {MIR_FROUNDP, "froundp", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
+  {MIR_FROUNDZ, "froundz", {MIR_OP_FLOAT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_BOUND}},
   {MIR_ADDR, "addr", {MIR_OP_INT | OUT_FLAG, MIR_OP_REG, MIR_OP_BOUND}},     /* MIR_OP_REG! */
   {MIR_ADDR8, "addr8", {MIR_OP_INT | OUT_FLAG, MIR_OP_REG, MIR_OP_BOUND}},   /* MIR_OP_REG! */
   {MIR_ADDR16, "addr16", {MIR_OP_INT | OUT_FLAG, MIR_OP_REG, MIR_OP_BOUND}}, /* MIR_OP_REG! */
@@ -220,6 +234,198 @@ static const struct insn_desc insn_descs[] = {
   {MIR_RSHS, "rshs", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_URSH, "ursh", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_URSHS, "urshs", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+#define MMX_BIN_DESC(NAME, name)                                                   \
+  {MIR_MMX_##NAME, "mmx_" name,                                                  \
+   {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_BOUND}}
+  MMX_BIN_DESC (PADDUSW, "paddusw"),
+  MMX_BIN_DESC (PADDW, "paddw"),
+  MMX_BIN_DESC (PADDD, "paddd"),
+  MMX_BIN_DESC (PMULHW, "pmulhw"),
+  MMX_BIN_DESC (PMADDWD, "pmaddwd"),
+  MMX_BIN_DESC (PUNPCKLWD, "punpcklwd"),
+  MMX_BIN_DESC (PUNPCKLDQ, "punpckldq"),
+  MMX_BIN_DESC (PAND, "pand"),
+  MMX_BIN_DESC (PADDSSW, "paddssw"),
+  MMX_BIN_DESC (PACKSSDW, "packssdw"),
+  MMX_BIN_DESC (PUNPCKLBW, "punpcklbw"),
+  MMX_BIN_DESC (PUNPCKHBW, "punpckhbw"),
+  MMX_BIN_DESC (PUNPCKHWD, "punpckhwd"),
+  MMX_BIN_DESC (PUNPCKHDQ, "punpckhdq"),
+  MMX_BIN_DESC (PACKSSWB, "packsswb"),
+  MMX_BIN_DESC (PACKUSWB, "packuswb"),
+  MMX_BIN_DESC (PCMPGTB, "pcmpgtb"),
+  MMX_BIN_DESC (PCMPGTW, "pcmpgtw"),
+  MMX_BIN_DESC (PCMPGTD, "pcmpgtd"),
+  MMX_BIN_DESC (PCMPEQB, "pcmpeqb"),
+  MMX_BIN_DESC (PCMPEQW, "pcmpeqw"),
+  MMX_BIN_DESC (PCMPEQD, "pcmpeqd"),
+  MMX_BIN_DESC (PMULLW, "pmullw"),
+  MMX_BIN_DESC (PSUBUSB, "psubusb"),
+  MMX_BIN_DESC (PSUBUSW, "psubusw"),
+  MMX_BIN_DESC (PADDUSB, "paddusb"),
+  MMX_BIN_DESC (PANDN, "pandn"),
+  MMX_BIN_DESC (POR, "por"),
+  MMX_BIN_DESC (PXOR, "pxor"),
+  MMX_BIN_DESC (PSUBSB, "psubsb"),
+  MMX_BIN_DESC (PSUBSW, "psubsw"),
+  MMX_BIN_DESC (PADDSB, "paddsb"),
+  MMX_BIN_DESC (PSUBB, "psubb"),
+  MMX_BIN_DESC (PSUBW, "psubw"),
+  MMX_BIN_DESC (PSUBD, "psubd"),
+  MMX_BIN_DESC (PADDB, "paddb"),
+  MMX_BIN_DESC (PMINUB, "pminub"),
+  MMX_BIN_DESC (PMAXUB, "pmaxub"),
+  MMX_BIN_DESC (PAVGB, "pavgb"),
+  MMX_BIN_DESC (PAVGW, "pavgw"),
+  MMX_BIN_DESC (PMULHUW, "pmulhuw"),
+  MMX_BIN_DESC (PMINSW, "pminsw"),
+  MMX_BIN_DESC (PMAXSW, "pmaxsw"),
+  MMX_BIN_DESC (PSADBW, "psadbw"),
+#undef MMX_BIN_DESC
+#define MMX_SHIFT_DESC(NAME, name)                                                \
+  {MIR_MMX_##NAME, "mmx_" name,                                                 \
+   {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_INT, MIR_OP_BOUND}}
+  MMX_SHIFT_DESC (PSRLW, "psrlw"),
+  MMX_SHIFT_DESC (PSRAW, "psraw"),
+  MMX_SHIFT_DESC (PSLLW, "psllw"),
+  MMX_SHIFT_DESC (PSRLD, "psrld"),
+  MMX_SHIFT_DESC (PSRAD, "psrad"),
+  MMX_SHIFT_DESC (PSLLD, "pslld"),
+  MMX_SHIFT_DESC (PSRLQ, "psrlq"),
+  MMX_SHIFT_DESC (PSLLQ, "psllq"),
+#undef MMX_SHIFT_DESC
+#define MMX_VSHIFT_DESC(NAME, name)                                               \
+  {MIR_MMX_V##NAME, "mmx_v" name,                                               \
+   {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_BOUND}}
+  MMX_VSHIFT_DESC (PSRLW, "psrlw"),
+  MMX_VSHIFT_DESC (PSRAW, "psraw"),
+  MMX_VSHIFT_DESC (PSLLW, "psllw"),
+  MMX_VSHIFT_DESC (PSRLD, "psrld"),
+  MMX_VSHIFT_DESC (PSRAD, "psrad"),
+  MMX_VSHIFT_DESC (PSLLD, "pslld"),
+  MMX_VSHIFT_DESC (PSRLQ, "psrlq"),
+  MMX_VSHIFT_DESC (PSLLQ, "psllq"),
+#undef MMX_VSHIFT_DESC
+  {MIR_ADD32NZCV,
+   "add32nzcv",
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_SUB32NZCV,
+   "sub32nzcv",
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+#define PSTATE_BIN_DESC(NAME, name)                                                   \
+  {MIR_##NAME##PSTATE, name "pstate",                                                \
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}}
+  PSTATE_BIN_DESC (ADD8, "add8"),
+  PSTATE_BIN_DESC (ADD16, "add16"),
+  PSTATE_BIN_DESC (ADD32, "add32"),
+  PSTATE_BIN_DESC (SUB8, "sub8"),
+  PSTATE_BIN_DESC (SUB16, "sub16"),
+  PSTATE_BIN_DESC (SUB32, "sub32"),
+  PSTATE_BIN_DESC (AND8, "and8"),
+  PSTATE_BIN_DESC (AND16, "and16"),
+  PSTATE_BIN_DESC (AND32, "and32"),
+  PSTATE_BIN_DESC (OR8, "or8"),
+  PSTATE_BIN_DESC (OR16, "or16"),
+  PSTATE_BIN_DESC (OR32, "or32"),
+  PSTATE_BIN_DESC (XOR8, "xor8"),
+  PSTATE_BIN_DESC (XOR16, "xor16"),
+  PSTATE_BIN_DESC (XOR32, "xor32"),
+#undef PSTATE_BIN_DESC
+#define PSTATE_STEP_DESC(NAME, name)                                                   \
+  {MIR_##NAME, name, {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}}
+  PSTATE_STEP_DESC (INC32PSTATEC0, "inc32pstatec0"),
+  PSTATE_STEP_DESC (INC32PSTATEC29, "inc32pstatec29"),
+  PSTATE_STEP_DESC (DEC32PSTATEC0, "dec32pstatec0"),
+  PSTATE_STEP_DESC (DEC32PSTATEC29, "dec32pstatec29"),
+#undef PSTATE_STEP_DESC
+  {MIR_PSTATE_GET, "pstate_get", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_SET, "pstate_set", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_SFENCE, "sfence", {MIR_OP_BOUND}},
+  {MIR_F32ADD, "f32add", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32SUB, "f32sub", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32MUL, "f32mul", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32DIV, "f32div", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32SQRT, "f32sqrt", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_I32TOF32, "i32tof32", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32TOI32, "f32toi32", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32TOI32Z, "f32toi32z", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32X4ADD, "f32x4add", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG,
+    MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32X4MUL, "f32x4mul", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG,
+    MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32X4SUB, "f32x4sub", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG,
+    MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32X4DIV, "f32x4div", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG,
+    MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32X4SQRT, "f32x4sqrt", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG,
+    MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32X4RCP, "f32x4rcp", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG,
+    MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_F32X4RSQRT, "f32x4rsqrt", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG,
+    MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_I32X2TOF32, "i32x2tof32", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG,
+    MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+
+  {MIR_EQNEUTRAL, "eqneutral",
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_EQSNEUTRAL, "eqsneutral",
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+#define FP_PSTATE_CMP_DESC(NAME, name, mode)                                      \
+  {MIR_##NAME##PSTATE, name "pstate",                                           \
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG, mode, mode, MIR_OP_INT, MIR_OP_BOUND}}
+  FP_PSTATE_CMP_DESC (FEQ, "feq", MIR_OP_FLOAT),
+  FP_PSTATE_CMP_DESC (DEQ, "deq", MIR_OP_DOUBLE),
+  FP_PSTATE_CMP_DESC (FLT, "flt", MIR_OP_FLOAT),
+  FP_PSTATE_CMP_DESC (DLT, "dlt", MIR_OP_DOUBLE),
+#undef FP_PSTATE_CMP_DESC
+  {MIR_FCMPX87, "fcmpx87", {MIR_OP_INT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_FLOAT, MIR_OP_BOUND}},
+  {MIR_DCMPX87, "dcmpx87", {MIR_OP_INT | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_BOUND}},
+  {MIR_FCMPX87PSTATE, "fcmpx87pstate",
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_FLOAT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_DCMPX87PSTATE, "dcmpx87pstate",
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_O, "pstate_o", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_C, "pstate_c", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_NC, "pstate_nc", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_Z, "pstate_z", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_S, "pstate_s", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_L, "pstate_l", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_LE, "pstate_le", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_PSTATE_LS, "pstate_ls", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+#define PSTATE_BRANCH_DESC(NAME, name) \
+  {MIR_PSTATE_B##NAME, "pstate_b" name, {MIR_OP_LABEL, MIR_OP_INT, MIR_OP_BOUND}}
+  PSTATE_BRANCH_DESC (VS, "vs"),
+  PSTATE_BRANCH_DESC (VC, "vc"),
+  PSTATE_BRANCH_DESC (CS, "cs"),
+  PSTATE_BRANCH_DESC (CC, "cc"),
+  PSTATE_BRANCH_DESC (EQ, "eq"),
+  PSTATE_BRANCH_DESC (NE, "ne"),
+  PSTATE_BRANCH_DESC (LS, "ls"),
+  PSTATE_BRANCH_DESC (HI, "hi"),
+  PSTATE_BRANCH_DESC (MI, "mi"),
+  PSTATE_BRANCH_DESC (PL, "pl"),
+  PSTATE_BRANCH_DESC (LT, "lt"),
+  PSTATE_BRANCH_DESC (GE, "ge"),
+  PSTATE_BRANCH_DESC (LE, "le"),
+  PSTATE_BRANCH_DESC (GT, "gt"),
+#undef PSTATE_BRANCH_DESC
+#define NZCV_BRANCH_DESC(NAME, name) \
+  {MIR_NZCV_B##NAME, "nzcv_b" name, {MIR_OP_LABEL, MIR_OP_INT, MIR_OP_BOUND}}
+  NZCV_BRANCH_DESC (VS, "vs"),
+  NZCV_BRANCH_DESC (VC, "vc"),
+  NZCV_BRANCH_DESC (CS, "cs"),
+  NZCV_BRANCH_DESC (CC, "cc"),
+  NZCV_BRANCH_DESC (EQ, "eq"),
+  NZCV_BRANCH_DESC (NE, "ne"),
+  NZCV_BRANCH_DESC (MI, "mi"),
+  NZCV_BRANCH_DESC (PL, "pl"),
+#undef NZCV_BRANCH_DESC
+  {MIR_BFI8_0, "bfi8_0", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_BFI8_8, "bfi8_8", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_BFI8_16, "bfi8_16", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_BFI8_24, "bfi8_24", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_BFI8_32, "bfi8_32", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_BFI16_0, "bfi16_0", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_EQ, "eq", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_EQS, "eqs", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_FEQ, "feq", {MIR_OP_INT | OUT_FLAG, MIR_OP_FLOAT, MIR_OP_FLOAT, MIR_OP_BOUND}},
@@ -331,6 +537,8 @@ static const struct insn_desc insn_descs[] = {
    {MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_VA_START, "va_start", {MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_VA_END, "va_end", {MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_FAULT_STORE, "fault_store",
+   {MIR_OP_LABEL, MIR_OP_UNDEF | OUT_FLAG, MIR_OP_UNDEF, MIR_OP_BOUND}},
   {MIR_LABEL, "label", {MIR_OP_BOUND}},
   {MIR_UNSPEC, "unspec", {MIR_OP_BOUND}},
   {MIR_PRSET, "prset", {MIR_OP_UNDEF, MIR_OP_INT, MIR_OP_BOUND}},
@@ -338,6 +546,69 @@ static const struct insn_desc insn_descs[] = {
   {MIR_PRBNE, "prbne", {MIR_OP_LABEL, MIR_OP_UNDEF, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_USE, "use", {MIR_OP_BOUND}},
   {MIR_PHI, "phi", {MIR_OP_BOUND}},
+  {MIR_STENCIL_CONST, "stencil_const",
+   {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_READ_COUNTER, "read_counter", {MIR_OP_INT | OUT_FLAG, MIR_OP_BOUND}},
+  {MIR_VMOV, "vmov", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VZERO, "vzero", {MIR_OP_V128 | OUT_FLAG, MIR_OP_BOUND}},
+  {MIR_VDUP32, "vdup32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VAND, "vand", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VOR, "vor", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VXOR, "vxor", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VANDN, "vandn", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VADD32, "vadd32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSUB32, "vsub32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSHL32I, "vshl32i", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VUSHR32I, "vushr32i", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VCMEQ32, "vcmeq32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VCMHI32, "vcmhi32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VUMINV32, "vuminv32", {MIR_OP_INT | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VBSL, "vbsl", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFADD32, "vfadd32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFSUB32, "vfsub32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFMUL32, "vfmul32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFDIV32, "vfdiv32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFSQRT32, "vfsqrt32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFADD32S, "vfadd32s", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFSUB32S, "vfsub32s", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFMUL32S, "vfmul32s", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFDIV32S, "vfdiv32s", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFSQRT32S, "vfsqrt32s", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFCMEQ32, "vfcmeq32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFCMGT32, "vfcmgt32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFCMGE32, "vfcmge32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSCVTF32, "vscvtf32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFRINTX32, "vfrintx32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFRINTZ32, "vfrintz32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VFCVTZS32, "vfcvtzs32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VZIP1_32, "vzip1_32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VZIP2_32, "vzip2_32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSHUF32, "vshuf32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VINSLO64, "vinslo64", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VINSHI64, "vinshi64", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VEXTLO64, "vextlo64", {MIR_OP_INT | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VEXTHI64, "vexthi64", {MIR_OP_INT | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VINSLOD, "vinslod", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_DOUBLE, MIR_OP_BOUND}},
+  {MIR_VEXTLOD, "vextlod", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VINS32, "vins32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VEXT32, "vext32", {MIR_OP_INT | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VSIGNMASK32, "vsignmask32", {MIR_OP_INT | OUT_FLAG, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSSHR32I, "vsshr32i", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VCMGT32, "vcmgt32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSMULL32LO, "vsmull32lo", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSMULL32HI, "vsmull32hi", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VADD64, "vadd64", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSUB64, "vsub64", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VCMGT64, "vcmgt64", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_BOUND}},
+  {MIR_VSHL64I, "vshl64i", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VUSHR64I, "vushr64i", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VSSHR64I, "vsshr64i", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VINSV32, "vinsv32",
+   {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VFROMI32, "vfromi32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VFROMI64, "vfromi64", {MIR_OP_V128 | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VMOVI32, "vmovi32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_FPCTL, "fpctl", {MIR_OP_INT | OUT_FLAG, MIR_OP_BOUND}},
   {MIR_INVALID_INSN, "invalid-insn", {MIR_OP_BOUND}},
 };
 
@@ -347,7 +618,9 @@ static void check_and_prepare_insn_descs (MIR_context_t ctx) {
   VARR_CREATE (size_t, insn_nops, ctx->alloc, 0);
   for (i = 0; i < MIR_INSN_BOUND; i++) {
     mir_assert (insn_descs[i].code == i);
-    for (j = 0; insn_descs[i].op_modes[j] != MIR_OP_BOUND; j++);
+    for (j = 0; j < sizeof (insn_descs[i].op_modes)
+                && insn_descs[i].op_modes[j] != MIR_OP_BOUND; j++);
+    mir_assert (j < sizeof (insn_descs[i].op_modes));
     VARR_PUSH (size_t, insn_nops, j);
   }
 }
@@ -357,6 +630,7 @@ static MIR_op_mode_t type2mode (MIR_type_t type) {
           : type == MIR_T_F   ? MIR_OP_FLOAT
           : type == MIR_T_D   ? MIR_OP_DOUBLE
           : type == MIR_T_LD  ? MIR_OP_LDOUBLE
+          : type == MIR_T_V128 ? MIR_OP_V128
                               : MIR_OP_INT);
 }
 
@@ -576,7 +850,11 @@ static MIR_reg_t create_func_reg (MIR_context_t ctx, MIR_func_t func, const char
       MIR_get_error_func (ctx) (MIR_hard_reg_error,
                                 "reg %s tied to hard reg %s can not be of type %s", name,
                                 hard_reg_name, MIR_type_str (ctx, type));
-    } else if (target_fixed_hard_reg_p (hr)) {
+    } else if (target_fixed_hard_reg_p (hr)
+#if defined(__x86_64__) || defined(_M_AMD64)
+               && strcmp (hard_reg_name, "rbp") != 0
+#endif
+    ) {
       MIR_get_error_func (ctx) (MIR_hard_reg_error,
                                 "reg %s can not be tied to reserved hard reg %s", name,
                                 hard_reg_name);
@@ -751,6 +1029,10 @@ MIR_context_t _MIR_init (MIR_alloc_t alloc, MIR_code_alloc_t code_alloc) {
   ctx->scan_ctx = NULL;
   ctx->hard_reg_ctx = NULL;
   ctx->interp_ctx = NULL;
+  used_labels = NULL;
+  ctx->thunk_prefix_size = 0;
+  ctx->thunk_entry_alignment = 16;
+  ctx->thunk_prefix_frozen_p = FALSE;
 #ifndef NDEBUG
   for (MIR_insn_code_t c = 0; c < MIR_INVALID_INSN; c++) mir_assert (c == insn_descs[c].code);
 #endif
@@ -772,7 +1054,6 @@ MIR_context_t _MIR_init (MIR_alloc_t alloc, MIR_code_alloc_t code_alloc) {
   simplify_init (ctx);
   VARR_CREATE (char, temp_string, alloc, 64);
   VARR_CREATE (uint8_t, temp_data, alloc, 512);
-  VARR_CREATE (uint8_t, used_label_p, alloc, 512);
 #if !MIR_NO_IO
   io_init (ctx);
 #endif
@@ -891,7 +1172,7 @@ void MIR_finish (MIR_context_t ctx) {
   io_finish (ctx);
 #endif
   VARR_DESTROY (uint8_t, temp_data);
-  VARR_DESTROY (uint8_t, used_label_p);
+  if (used_labels != NULL) HTAB_DESTROY (MIR_insn_t, used_labels);
   VARR_DESTROY (char, temp_string);
   while (VARR_LENGTH (MIR_proto_t, unspec_protos) != 0) {
     MIR_proto_t proto = VARR_POP (MIR_proto_t, unspec_protos);
@@ -931,6 +1212,30 @@ MIR_module_t MIR_new_module (MIR_context_t ctx, const char *name) {
 
 DLIST (MIR_module_t) * MIR_get_module_list (MIR_context_t ctx) { return &all_modules; }
 
+void MIR_remove_module (MIR_context_t ctx, MIR_module_t module) {
+  MIR_item_t item;
+
+  if (module == NULL || module == curr_module)
+    MIR_get_error_func (ctx) (MIR_wrong_param_value_error,
+                              "Removing a null or unfinished MIR module");
+  for (size_t i = 0; i < VARR_LENGTH (MIR_module_t, modules_to_link); i++)
+    if (VARR_GET (MIR_module_t, modules_to_link, i) == module)
+      MIR_get_error_func (ctx) (MIR_wrong_param_value_error,
+                                "Removing a MIR module before it is linked");
+  for (item = DLIST_HEAD (MIR_item_t, module->items); item != NULL;
+       item = DLIST_NEXT (MIR_item_t, item))
+    if (item->export_p)
+      MIR_get_error_func (ctx) (MIR_wrong_param_value_error,
+                                "Removing a MIR module containing an export");
+  for (item = DLIST_HEAD (MIR_item_t, module->items); item != NULL;
+       item = DLIST_NEXT (MIR_item_t, item)) {
+    const char *name = MIR_item_name (ctx, item);
+    if (name != NULL && item_tab_find (ctx, name, module) == item) item_tab_remove (ctx, item);
+  }
+  DLIST_REMOVE (MIR_module_t, all_modules, module);
+  remove_module (ctx, module, TRUE);
+}
+
 static const char *type_str (MIR_context_t ctx, MIR_type_t tp) {
   int n;
   char str[100];
@@ -947,6 +1252,7 @@ static const char *type_str (MIR_context_t ctx, MIR_type_t tp) {
   case MIR_T_F: return "f";
   case MIR_T_D: return "d";
   case MIR_T_LD: return "ld";
+  case MIR_T_V128: return "v128";
   case MIR_T_P: return "p";
   case MIR_T_RBLK: return "rblk";
   case MIR_T_UNDEF: return "undef";
@@ -976,6 +1282,7 @@ static const char *mode_str (MIR_op_mode_t mode) {
   case MIR_OP_FLOAT: return "float";
   case MIR_OP_DOUBLE: return "double";
   case MIR_OP_LDOUBLE: return "ldouble";
+  case MIR_OP_V128: return "v128";
   case MIR_OP_REF: return "ref";
   case MIR_OP_STR: return "str";
   case MIR_OP_MEM: return "mem";
@@ -1156,6 +1463,7 @@ size_t _MIR_type_size (MIR_context_t ctx MIR_UNUSED, MIR_type_t type) {
   case MIR_T_F: return sizeof (float);
   case MIR_T_D: return sizeof (double);
   case MIR_T_LD: return sizeof (long double);
+  case MIR_T_V128: return 16;
   case MIR_T_P: return sizeof (void *);
   default: mir_assert (FALSE); return 1;
   }
@@ -1169,7 +1477,7 @@ MIR_item_t MIR_new_data (MIR_context_t ctx, const char *name, MIR_type_t el_type
   MIR_data_t data;
   size_t el_len;
 
-  if (wrong_type_p (el_type)) {
+  if (wrong_type_p (el_type) || el_type == MIR_T_V128) {
     MIR_free (ctx->alloc, item);
     MIR_get_error_func (ctx) (MIR_wrong_type_error, "wrong type in data %s", name);
   }
@@ -1300,6 +1608,7 @@ static MIR_proto_t create_proto (MIR_context_t ctx, const char *name, size_t nre
   for (size_t i = 0; i < nres; i++) proto->res_types[i] = canon_type (res_types[i]);
   proto->nres = (uint32_t) nres;
   proto->vararg_p = vararg_p != 0;
+  proto->light_p = 0;
   VARR_CREATE (MIR_var_t, proto->args, ctx->alloc, nargs);
   for (size_t i = 0; i < nargs; i++) {
     arg = args[i];
@@ -1318,8 +1627,11 @@ static MIR_item_t new_proto_arr (MIR_context_t ctx, const char *name, size_t nre
   if (curr_module == NULL)
     MIR_get_error_func (ctx) (MIR_no_module_error, "Creating proto %s outside module", name);
   for (size_t i = 0; i < nres; i++)
-    if (wrong_type_p (res_types[i]))
+    if (wrong_type_p (res_types[i]) || res_types[i] == MIR_T_V128)
       MIR_get_error_func (ctx) (MIR_wrong_type_error, "wrong result type in proto %s", name);
+  for (size_t i = 0; i < nargs; i++)
+    if (args[i].type == MIR_T_V128)
+      MIR_get_error_func (ctx) (MIR_wrong_type_error, "v128 argument in proto %s", name);
   proto_item = create_item (ctx, MIR_proto_item, "proto");
   proto_item->u.proto = create_proto (ctx, name, nres, res_types, nargs, vararg_p, args);
   tab_item = add_item (ctx, proto_item);
@@ -1364,6 +1676,13 @@ MIR_item_t MIR_new_proto (MIR_context_t ctx, const char *name, size_t nres, MIR_
   return proto_item;
 }
 
+void MIR_set_proto_light (MIR_context_t ctx, MIR_item_t proto_item) {
+  if (proto_item == NULL || proto_item->item_type != MIR_proto_item)
+    MIR_get_error_func (ctx) (MIR_wrong_param_value_error,
+                              "MIR_set_proto_light: not a proto item");
+  proto_item->u.proto->light_p = 1;
+}
+
 MIR_item_t MIR_new_vararg_proto (MIR_context_t ctx, const char *name, size_t nres,
                                  MIR_type_t *res_types, size_t nargs, ...) {
   va_list argp;
@@ -1386,8 +1705,11 @@ static MIR_item_t new_func_arr (MIR_context_t ctx, const char *name, size_t nres
                               "Creating function when previous function %s is not finished",
                               curr_func->name);
   for (size_t i = 0; i < nres; i++)
-    if (wrong_type_p (res_types[i]))
+    if (wrong_type_p (res_types[i]) || res_types[i] == MIR_T_V128)
       MIR_get_error_func (ctx) (MIR_wrong_type_error, "wrong result type in func %s", name);
+  for (size_t i = 0; i < nargs; i++)
+    if (vars[i].type == MIR_T_V128)
+      MIR_get_error_func (ctx) (MIR_wrong_type_error, "v128 argument in func %s", name);
   func_item = create_item (ctx, MIR_func_item, "function");
   curr_func = func_item->u.func = func
     = MIR_malloc (ctx->alloc, sizeof (struct MIR_func) + nres * sizeof (MIR_type_t));
@@ -1412,6 +1734,18 @@ static MIR_item_t new_func_arr (MIR_context_t ctx, const char *name, size_t nres
   func->expr_p = func->jret_p = FALSE;
   func->n_inlines = 0;
   func->machine_code = func->call_addr = NULL;
+  func->machine_code_len = 0;
+  func->machine_code_prefix_p = FALSE;
+  func->aarch64_preserve_none_p = FALSE;
+  func->machine_code_stencil = NULL;
+  func->machine_code_stencil_data = NULL;
+  func->machine_code_fault_store = NULL;
+  func->machine_code_fault_store_data = NULL;
+  func->machine_code_seam = NULL;
+  func->machine_code_seam_data = NULL;
+  func->machine_code_marker = NULL;
+  func->machine_code_marker_data = NULL;
+  func->x86_native_reciprocal_p = FALSE;
   func->first_lref = NULL;
   func_regs_init (ctx, func);
   for (size_t i = 0; i < nargs; i++) {
@@ -1485,7 +1819,8 @@ static MIR_reg_t new_func_reg (MIR_context_t ctx, MIR_func_t func, MIR_type_t ty
      out, so an ldouble reg asked for by a front end on such a host reached the
      type check of an i2d as 'ldouble' where 'double' was expected */
   type = canon_type (type);
-  if (type != MIR_T_I64 && type != MIR_T_F && type != MIR_T_D && type != MIR_T_LD)
+  if (type != MIR_T_I64 && type != MIR_T_F && type != MIR_T_D && type != MIR_T_LD
+      && type != MIR_T_V128)
     MIR_get_error_func (ctx) (MIR_reg_type_error, "wrong type for var %s: got '%s'", name,
                               type_str (ctx, type));
   reg = (MIR_reg_t) VARR_LENGTH (MIR_var_t, func->vars) + 1;
@@ -1574,9 +1909,9 @@ void MIR_finish_func (MIR_context_t ctx) {
     code = insn->code;
     if (code == MIR_RET) ret_p = TRUE;
     if (code == MIR_JRET) jret_p = TRUE;
-    if (code == MIR_PHI || code == MIR_USE) {
+    if (code == MIR_PHI) {
       curr_func = NULL;
-      MIR_get_error_func (ctx) (MIR_vararg_func_error, "use or phi can be used only internally");
+      MIR_get_error_func (ctx) (MIR_vararg_func_error, "phi can be used only internally");
     } else if (!curr_func->vararg_p && code == MIR_VA_START) {
       curr_func = NULL;
       MIR_get_error_func (ctx) (MIR_vararg_func_error, "va_start is not in vararg function");
@@ -1598,6 +1933,19 @@ void MIR_finish_func (MIR_context_t ctx) {
               "func %s: in instruction '%s': number of operands in return does not "
               "correspond number of function returns. Expected %d, got %d",
               func_name, insn_descs[code].name, cf_nres, actual_nops);
+    } else if (code == MIR_FAULT_STORE) {
+      MIR_op_t mem = insn->ops[1], value = insn->ops[2];
+      if (mem.mode != MIR_OP_MEM || value.mode != MIR_OP_REG
+          || (mem.u.mem.type != MIR_T_I8 && mem.u.mem.type != MIR_T_U8
+              && mem.u.mem.type != MIR_T_I16 && mem.u.mem.type != MIR_T_U16
+              && mem.u.mem.type != MIR_T_I32 && mem.u.mem.type != MIR_T_U32
+              && mem.u.mem.type != MIR_T_I64 && mem.u.mem.type != MIR_T_U64
+              && mem.u.mem.type != MIR_T_F && mem.u.mem.type != MIR_T_D)) {
+        curr_func = NULL;
+        MIR_get_error_func (ctx) (MIR_invalid_insn_error,
+                                  "func %s: fault_store requires scalar memory destination and register value",
+                                  func_name);
+      }
     } else if (MIR_call_code_p (code)) {
       expr_p = FALSE;
     } else if (code == MIR_BO || code == MIR_UBO || code == MIR_BNO || code == MIR_UBNO) {
@@ -1725,7 +2073,8 @@ void MIR_finish_func (MIR_context_t ctx) {
                   "func %s: in instruction '%s': expected reg for operand #%d. Got '%s'", func_name,
                   insn_descs[code].name, i + 1, mode_str (insn->ops[i].mode));
       } else if (expected_mode != MIR_OP_UNDEF
-                 && (mode == MIR_OP_UINT ? MIR_OP_INT : mode) != expected_mode) {
+                 && mode != expected_mode
+                 && !(mode == MIR_OP_UINT && expected_mode == MIR_OP_INT)) {
         curr_func = NULL;
         MIR_get_error_func (
           ctx) (MIR_op_mode_error,
@@ -1946,6 +2295,7 @@ void MIR_load_module (MIR_context_t ctx, MIR_module_t m) {
       if (item->item_type == MIR_lref_data_item) lref_p = TRUE;
       item = load_bss_data_section (ctx, item, FALSE);
     } else if (item->item_type == MIR_func_item) {
+      ctx->thunk_prefix_frozen_p = TRUE;
       if (item->addr == NULL) {
         item->addr = _MIR_get_thunk (ctx);
 #if defined(MIR_DEBUG)
@@ -2147,6 +2497,11 @@ MIR_op_mode_t MIR_insn_op_mode (MIR_context_t ctx, MIR_insn_t insn, size_t nop, 
   case MIR_ADDR32: *out_p = nop == 0; return nop == 0 ? MIR_OP_INT : insn->ops[nop].mode;
   case MIR_PHI: *out_p = nop == 0; return insn->ops[nop].mode;
   case MIR_USE: return insn->ops[nop].mode;
+  case MIR_FAULT_STORE:
+    if (nop == 0) return MIR_OP_LABEL;
+    *out_p = nop == 1;
+    return insn->ops[1].u.mem.type == MIR_T_F ? MIR_OP_FLOAT
+           : insn->ops[1].u.mem.type == MIR_T_D ? MIR_OP_DOUBLE : MIR_OP_INT;
   case MIR_CALL:
   case MIR_INLINE:
   case MIR_INLAY:
@@ -2416,7 +2771,8 @@ void _MIR_free_insn (MIR_context_t ctx MIR_UNUSED, MIR_insn_t insn) { MIR_free (
 static MIR_reg_t new_temp_reg (MIR_context_t ctx, MIR_type_t type, MIR_func_t func) {
   char reg_name[30];
 
-  if (type != MIR_T_I64 && type != MIR_T_F && type != MIR_T_D && type != MIR_T_LD)
+  if (type != MIR_T_I64 && type != MIR_T_F && type != MIR_T_D && type != MIR_T_LD
+      && type != MIR_T_V128)
     MIR_get_error_func (ctx) (MIR_reg_type_error, "wrong type %s for temporary register",
                               type_str (ctx, type));
   mir_assert (func != NULL);
@@ -2565,6 +2921,7 @@ static MIR_op_t new_mem_op (MIR_context_t ctx MIR_UNUSED, MIR_type_t type, MIR_d
   op.u.mem.index = index;
   op.u.mem.scale = scale;
   op.u.mem.nloc = 0;
+  op.u.mem.code_marker = 0;
   op.u.mem.alias = alias;
   op.u.mem.nonalias = nonalias;
   return op;
@@ -2593,6 +2950,7 @@ static MIR_op_t new_var_mem_op (MIR_context_t ctx MIR_UNUSED, MIR_type_t type, M
   op.u.var_mem.index = index;
   op.u.var_mem.scale = scale;
   op.u.var_mem.nloc = 0;
+  op.u.var_mem.code_marker = 0;
   op.u.var_mem.alias = alias;
   op.u.var_mem.nonalias = nonalias;
   return op;
@@ -3284,7 +3642,6 @@ static void simplify_finish (MIR_context_t ctx) {
 
 static void simplify_module_init (MIR_context_t ctx) {
   new_label_num = 0;
-  VARR_TRUNC (uint8_t, used_label_p, 0);
 }
 
 static void vn_empty (MIR_context_t ctx) { HTAB_CLEAR (val_t, val_tab); }
@@ -3311,10 +3668,11 @@ void _MIR_get_temp_item_name (MIR_context_t ctx MIR_UNUSED, MIR_module_t module,
 }
 
 static MIR_insn_code_t get_type_move_code (MIR_type_t type) {
-  return (type == MIR_T_F    ? MIR_FMOV
-          : type == MIR_T_D  ? MIR_DMOV
-          : type == MIR_T_LD ? MIR_LDMOV
-                             : MIR_MOV);
+  return (type == MIR_T_F      ? MIR_FMOV
+          : type == MIR_T_D    ? MIR_DMOV
+          : type == MIR_T_LD   ? MIR_LDMOV
+          : type == MIR_T_V128 ? MIR_VMOV
+                               : MIR_MOV);
 }
 
 static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t insn, int nop,
@@ -3325,9 +3683,11 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
   MIR_func_t func = func_item->u.func;
   MIR_type_t type;
   MIR_op_mode_t value_mode = op->value_mode;
-  int move_p = code == MIR_MOV || code == MIR_FMOV || code == MIR_DMOV || code == MIR_LDMOV;
+  int move_p = code == MIR_MOV || code == MIR_FMOV || code == MIR_DMOV || code == MIR_LDMOV
+               || code == MIR_VMOV;
 
   if (code == MIR_PHI || code == MIR_USE) return; /* do nothing: it is use or phi insn */
+  if (code == MIR_STENCIL_CONST && nop != 0) return;
   if (code == MIR_UNSPEC && nop == 0) return;     /* do nothing: it is an unspec code */
   if (MIR_call_code_p (code)) {
     if (nop == 0) return; /* do nothing: it is a prototype */
@@ -3338,6 +3698,16 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
   if (code == MIR_VA_ARG && nop == 2) return; /* do nothing: this operand is used as a type */
   if ((code == MIR_PRBEQ || code == MIR_PRBNE) && nop == 2) return; /* it is a property */
   if (code == MIR_PRSET && nop == 1) return;                        /* it is a property */
+  if (code >= MIR_MMX_PSRLW && code <= MIR_MMX_PSLLQ && nop == 2
+      && (op->mode == MIR_OP_INT || op->mode == MIR_OP_UINT))
+    return;
+  if ((((code == MIR_VSHL32I || code == MIR_VUSHR32I || code == MIR_VSSHR32I || code == MIR_VSHL64I
+          || code == MIR_VUSHR64I || code == MIR_VSSHR64I || code == MIR_VEXT32)
+         && nop == 2)
+       || (code == MIR_VMOVI32 && nop == 1)
+       || ((code == MIR_VSHUF32 || code == MIR_VINS32 || code == MIR_VINSV32) && nop == 3))
+      && (op->mode == MIR_OP_INT || op->mode == MIR_OP_UINT))
+    return;
   switch (op->mode) {
   case MIR_OP_REF:
     if (keep_ref_p) break;
@@ -3444,7 +3814,7 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
                && op->u.mem.disp == 0) {
       addr_reg = op->u.mem.index;
     } else {
-      int after_p = !move_p && out_p;
+      int after_p = !move_p && out_p && code != MIR_FAULT_STORE;
       MIR_reg_t disp_reg = 0, scale_ind_reg = op->u.mem.index;
       MIR_reg_t base_reg = op->u.mem.base, base_ind_reg = 0;
 
@@ -3500,7 +3870,8 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
     mem_op.u.mem.disp = 0;
     mem_op.u.mem.index = 0;
     mem_op.u.mem.scale = 0;
-    if (move_p && (nop == 1 || insn->ops[1].mode == MIR_OP_REG)) {
+    if ((move_p && (nop == 1 || insn->ops[1].mode == MIR_OP_REG))
+        || (code == MIR_FAULT_STORE && nop == 1)) {
       *op = mem_op;
     } else if (((code == MIR_VA_START && nop == 0)
                 || ((code == MIR_VA_ARG || code == MIR_VA_BLOCK_ARG) && nop == 1)
@@ -3509,7 +3880,7 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
       *op = MIR_new_reg_op (ctx, addr_reg);
     } else if (!MIR_all_blk_type_p (mem_op.u.mem.type) || !MIR_call_code_p (code)) {
       type = (mem_op.u.mem.type == MIR_T_F || mem_op.u.mem.type == MIR_T_D
-                  || mem_op.u.mem.type == MIR_T_LD
+                  || mem_op.u.mem.type == MIR_T_LD || mem_op.u.mem.type == MIR_T_V128
                 ? mem_op.u.mem.type
                 : MIR_T_I64);
       code = get_type_move_code (type);
@@ -3601,26 +3972,33 @@ static void make_one_ret (MIR_context_t ctx, MIR_item_t func_item) {
   }
 }
 
+static htab_hash_t used_label_hash (MIR_insn_t label, void *arg MIR_UNUSED) {
+  return (htab_hash_t) mir_hash_finish (mir_hash_step (mir_hash_init (0), (uintptr_t) label));
+}
+
+static int used_label_eq (MIR_insn_t a, MIR_insn_t b, void *arg MIR_UNUSED) { return a == b; }
+
 static void mark_used_label (MIR_context_t ctx, MIR_label_t label) {
-  int64_t label_num = label->ops[0].u.i;
-  while (label_num >= (int64_t) VARR_LENGTH (uint8_t, used_label_p))
-    VARR_PUSH (uint8_t, used_label_p, FALSE);
-  VARR_SET (uint8_t, used_label_p, label_num, TRUE);
+  MIR_insn_t found;
+
+  if (used_labels == NULL)
+    HTAB_CREATE (MIR_insn_t, used_labels, ctx->alloc, 16, used_label_hash, used_label_eq, NULL);
+  HTAB_DO (MIR_insn_t, used_labels, label, HTAB_INSERT, found);
 }
 
 static void remove_unused_and_enumerate_labels (MIR_context_t ctx, MIR_item_t func_item) {
   for (size_t i = 0; i < VARR_LENGTH (MIR_insn_t, labels); i++) {
     MIR_insn_t label = VARR_GET (MIR_insn_t, labels, i);
-    int64_t label_num = label->ops[0].u.i;
+    MIR_insn_t found;
 
-    if (label_num < (int64_t) VARR_LENGTH (uint8_t, used_label_p)
-        && VARR_GET (uint8_t, used_label_p, label_num)) {
+    if (used_labels != NULL && HTAB_DO (MIR_insn_t, used_labels, label, HTAB_FIND, found)) {
       label->ops[0] = MIR_new_int_op (ctx, new_label_num++);
       continue;
     }
     MIR_remove_insn (ctx, func_item, label);
   }
   VARR_TRUNC (MIR_insn_t, labels, 0);
+  if (used_labels != NULL) HTAB_DESTROY (MIR_insn_t, used_labels);
 }
 
 MIR_insn_code_t MIR_reverse_branch_code (MIR_insn_code_t code) {
@@ -3629,6 +4007,28 @@ MIR_insn_code_t MIR_reverse_branch_code (MIR_insn_code_t code) {
   case MIR_BTS: return MIR_BFS;
   case MIR_BF: return MIR_BT;
   case MIR_BFS: return MIR_BTS;
+  case MIR_PSTATE_BVS: return MIR_PSTATE_BVC;
+  case MIR_PSTATE_BVC: return MIR_PSTATE_BVS;
+  case MIR_PSTATE_BCS: return MIR_PSTATE_BCC;
+  case MIR_PSTATE_BCC: return MIR_PSTATE_BCS;
+  case MIR_PSTATE_BEQ: return MIR_PSTATE_BNE;
+  case MIR_PSTATE_BNE: return MIR_PSTATE_BEQ;
+  case MIR_PSTATE_BLS: return MIR_PSTATE_BHI;
+  case MIR_PSTATE_BHI: return MIR_PSTATE_BLS;
+  case MIR_PSTATE_BMI: return MIR_PSTATE_BPL;
+  case MIR_PSTATE_BPL: return MIR_PSTATE_BMI;
+  case MIR_PSTATE_BLT: return MIR_PSTATE_BGE;
+  case MIR_PSTATE_BGE: return MIR_PSTATE_BLT;
+  case MIR_PSTATE_BLE: return MIR_PSTATE_BGT;
+  case MIR_PSTATE_BGT: return MIR_PSTATE_BLE;
+  case MIR_NZCV_BVS: return MIR_NZCV_BVC;
+  case MIR_NZCV_BVC: return MIR_NZCV_BVS;
+  case MIR_NZCV_BCS: return MIR_NZCV_BCC;
+  case MIR_NZCV_BCC: return MIR_NZCV_BCS;
+  case MIR_NZCV_BEQ: return MIR_NZCV_BNE;
+  case MIR_NZCV_BNE: return MIR_NZCV_BEQ;
+  case MIR_NZCV_BMI: return MIR_NZCV_BPL;
+  case MIR_NZCV_BPL: return MIR_NZCV_BMI;
   case MIR_BEQ: return MIR_BNE;
   case MIR_BEQS: return MIR_BNES;
   case MIR_BNE: return MIR_BEQ;
@@ -3689,6 +4089,7 @@ static int simplify_func (MIR_context_t ctx, MIR_item_t func_item, int mem_float
   MIR_insn_code_t ext_code, rev_code;
   int jmps_num = 0, inline_p = FALSE;
 
+  mir_assert (used_labels == NULL);
   if (func_item->item_type != MIR_func_item)
     MIR_get_error_func (ctx) (MIR_wrong_param_value_error, "MIR_remove_simplify: wrong func item");
   vn_empty (ctx);
@@ -3720,12 +4121,14 @@ static int simplify_func (MIR_context_t ctx, MIR_item_t func_item, int mem_float
     MIR_insn_code_t code = insn->code;
     MIR_op_t temp_op;
 
-    if ((code == MIR_MOV || code == MIR_FMOV || code == MIR_DMOV || code == MIR_LDMOV)
+    if ((code == MIR_MOV || code == MIR_FMOV || code == MIR_DMOV || code == MIR_LDMOV
+         || code == MIR_VMOV)
         && insn->ops[0].mode == MIR_OP_MEM && insn->ops[1].mode == MIR_OP_MEM) {
       temp_op = MIR_new_reg_op (ctx, new_temp_reg (ctx,
                                                    code == MIR_MOV    ? MIR_T_I64
                                                    : code == MIR_FMOV ? MIR_T_F
                                                    : code == MIR_DMOV ? MIR_T_D
+                                                   : code == MIR_VMOV ? MIR_T_V128
                                                                       : MIR_T_LD,
                                                    func));
       MIR_insert_insn_after (ctx, func_item, insn, MIR_new_insn (ctx, code, insn->ops[0], temp_op));
@@ -3973,8 +4376,10 @@ static void rename_regs (MIR_context_t ctx, MIR_func_t func, MIR_func_t called_f
     sprintf (buff, ".c%d_", func->n_inlines);
     VARR_PUSH_ARR (char, temp_string, buff, strlen (buff));
     var = VARR_GET (MIR_var_t, vars, i);
-    type
-      = (var.type == MIR_T_F || var.type == MIR_T_D || var.type == MIR_T_LD ? var.type : MIR_T_I64);
+    type = (var.type == MIR_T_F || var.type == MIR_T_D || var.type == MIR_T_LD
+                || var.type == MIR_T_V128
+              ? var.type
+              : MIR_T_I64);
     old_reg = MIR_reg (ctx, var.name, called_func);
     VARR_PUSH_ARR (char, temp_string, var.name, strlen (var.name) + 1);
     if ((hard_reg_name = MIR_reg_hard_reg_name (ctx, old_reg, called_func)) != NULL) {
@@ -4391,10 +4796,10 @@ struct machine_code_ctx {
    If the reservation is exhausted or unavailable, fall back to individual
    mappings as before.  */
 #ifndef MIR_CODE_RESERVE_SIZE
-#if UINTPTR_MAX == 0xffffffffffffffffu && !defined(_WIN32)
-#define MIR_CODE_RESERVE_SIZE (128 * 1024 * 1024)
+#if UINTPTR_MAX == 0xffffffffffffffffu
+#define MIR_CODE_RESERVE_SIZE (256 * 1024 * 1024)
 #else
-#define MIR_CODE_RESERVE_SIZE 0 /* scarce address space (or Windows commit charge) */
+#define MIR_CODE_RESERVE_SIZE 0
 #endif
 #endif
 
@@ -4410,12 +4815,21 @@ static code_holder_t *get_last_code_holder (MIR_context_t ctx, size_t size) {
   }
   npages = (size + page_size) / page_size;
   len = page_size * npages;
+  mem = NULL;
   if (code_reserve_start != NULL && (size_t) (code_reserve_bound - code_reserve_free) >= len) {
     mem = code_reserve_free;
     code_reserve_free += len;
-  } else {
+#ifdef _WIN32
+    if (ctx->code_alloc == &default_code_alloc
+        && VirtualAlloc (mem, len, MEM_COMMIT, PAGE_EXECUTE_READWRITE) == NULL) {
+      code_reserve_free -= len;
+      mem = NULL;
+    }
+#endif
+  }
+  if (mem == NULL) {
     mem = (uint8_t *) MIR_mem_map (ctx->code_alloc, len);
-    if (mem == MAP_FAILED) return NULL;
+    if (mem == MAP_FAILED || mem == NULL) return NULL;
   }
   ch.start = mem;
   ch.free = mem;
@@ -4468,6 +4882,85 @@ uint8_t *_MIR_publish_code (MIR_context_t ctx, const uint8_t *code,
   if ((ch_ptr = get_last_code_holder (ctx, code_len)) != NULL)
     res = add_code (ctx, ch_ptr, code, code_len);
   return res;
+}
+
+uint8_t *_MIR_publish_thunk (MIR_context_t ctx, const uint8_t *code,
+                             size_t code_len) { /* thread safe */
+  const size_t prefix_size = ctx->thunk_prefix_size;
+  const size_t alignment = ctx->thunk_entry_alignment;
+  code_holder_t *ch_ptr;
+  uint8_t *allocation, *entry;
+  size_t entry_offset, allocation_len, request;
+
+  ctx->thunk_prefix_frozen_p = TRUE;
+  if (prefix_size == 0 && alignment == 16) return _MIR_publish_code (ctx, code, code_len);
+  mir_assert (alignment != 0 && (alignment & (alignment - 1)) == 0);
+  if (prefix_size > SIZE_MAX - code_len || prefix_size + code_len > SIZE_MAX - (alignment - 1))
+    MIR_get_error_func (ctx) (MIR_alloc_error, "Function thunk prefix allocation overflow");
+  request = prefix_size + code_len + alignment - 1;
+  if (request > SIZE_MAX - page_size)
+    MIR_get_error_func (ctx) (MIR_alloc_error, "Function thunk prefix request is too large");
+  if ((ch_ptr = get_last_code_holder (ctx, request)) == NULL) return NULL;
+  allocation = ch_ptr->free;
+  entry = (uint8_t *) (((uintptr_t) allocation + prefix_size + alignment - 1)
+                       & ~(uintptr_t) (alignment - 1));
+  entry_offset = (size_t) (entry - allocation);
+  allocation_len = entry_offset + code_len;
+  ch_ptr->free += allocation_len;
+  mir_assert (ch_ptr->free <= ch_ptr->bound);
+  MIR_mem_protect (ctx->code_alloc, ch_ptr->start, ch_ptr->bound - ch_ptr->start,
+                   PROT_WRITE_EXEC);
+  memset (allocation, 0, entry_offset);
+  memcpy (entry, code, code_len);
+  MIR_mem_protect (ctx->code_alloc, ch_ptr->start, ch_ptr->bound - ch_ptr->start,
+                   PROT_READ_EXEC);
+  _MIR_flush_code_cache (entry, entry + code_len);
+  mir_assert (entry - prefix_size >= allocation && entry + code_len <= ch_ptr->free);
+  return entry;
+}
+
+void MIR_set_thunk_prefix (MIR_context_t ctx, size_t prefix_size, size_t entry_alignment) {
+  if (ctx->thunk_prefix_frozen_p)
+    MIR_get_error_func (ctx) (MIR_wrong_param_value_error,
+                              "MIR_set_thunk_prefix after function-thunk allocation");
+  if (entry_alignment < 16 || (entry_alignment & (entry_alignment - 1)) != 0)
+    MIR_get_error_func (ctx) (MIR_wrong_param_value_error,
+                              "MIR thunk entry alignment is not a power of two of at least 16");
+  ctx->thunk_prefix_size = prefix_size;
+  ctx->thunk_entry_alignment = entry_alignment;
+}
+
+size_t MIR_get_thunk_prefix_size (MIR_context_t ctx) { return ctx->thunk_prefix_size; }
+
+void *MIR_get_thunk_prefix (MIR_context_t ctx, void *entry) {
+  return entry == NULL ? NULL : (uint8_t *) entry - ctx->thunk_prefix_size;
+}
+
+static void change_data (MIR_context_t ctx, uint8_t *addr, const void *data, size_t len) {
+  MIR_code_reloc_t reloc;
+  size_t prot_len, start;
+
+  if (ctx->code_alloc->mem_write_data != NULL) {
+    if (ctx->code_alloc->mem_write_data (addr, data, len, ctx->code_alloc->user_data) != 0)
+      MIR_get_error_func (ctx) (MIR_alloc_error, "Cannot update thunk prefix data");
+    return;
+  }
+
+  start = (size_t) addr / page_size * page_size;
+  prot_len = (size_t) addr + len - start;
+  reloc.offset = 0;
+  reloc.value = data;
+  _MIR_set_code (ctx->code_alloc, start, prot_len, addr, 1, &reloc, len);
+}
+
+void MIR_update_thunk_prefix (MIR_context_t ctx, void *entry, size_t offset,
+                              const void *data, size_t len) {
+  const size_t prefix_size = ctx->thunk_prefix_size;
+  if (entry == NULL || (data == NULL && len != 0) || offset > prefix_size
+      || len > prefix_size - offset)
+    MIR_get_error_func (ctx) (MIR_wrong_param_value_error,
+                              "MIR thunk prefix update is outside the configured prefix");
+  if (len != 0) change_data (ctx, (uint8_t *) entry - prefix_size + offset, data, len);
 }
 
 uint8_t *_MIR_publish_code_by_addr (MIR_context_t ctx, void *addr, const uint8_t *code,
@@ -4533,11 +5026,21 @@ static void code_init (MIR_context_t ctx) {
   VARR_CREATE (code_holder_t, code_holders, ctx->alloc, 128);
   code_reserve_start = code_reserve_free = code_reserve_bound = NULL;
   if (MIR_CODE_RESERVE_SIZE != 0) {
+#ifdef _WIN32
+    uint8_t *mem = ctx->code_alloc == &default_code_alloc
+      ? (uint8_t *) VirtualAlloc (NULL, MIR_CODE_RESERVE_SIZE, MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+      : NULL;
+    if (mem != MAP_FAILED && mem != NULL) {
+      code_reserve_start = code_reserve_free = mem;
+      code_reserve_bound = mem + MIR_CODE_RESERVE_SIZE;
+    }
+#else
     uint8_t *mem = (uint8_t *) MIR_mem_map (ctx->code_alloc, MIR_CODE_RESERVE_SIZE);
     if (mem != MAP_FAILED) {
       code_reserve_start = code_reserve_free = mem;
       code_reserve_bound = mem + MIR_CODE_RESERVE_SIZE;
     }
+#endif
   }
 }
 
@@ -4595,7 +5098,7 @@ typedef enum {
   REP3 (TAG_EL, MEM_DISP_INDEX, MEM_BASE_INDEX, MEM_DISP_BASE_INDEX),
   /* MIR types. The same order as MIR types: */
   REP8 (TAG_EL, TI8, TU8, TI16, TU16, TI32, TU32, TI64, TU64),
-  REP5 (TAG_EL, TF, TD, TP, TV, TBLOCK),
+  REP6 (TAG_EL, TF, TD, TLD, TV128, TP, TBLOCK),
   TAG_EL (TRBLOCK) = TAG_EL (TBLOCK) + MIR_BLK_NUM,
   TAG_EL (EOI),
   TAG_EL (EOFILE), /* end of insn with variable number operands (e.g. a call) or end of file */
@@ -5375,7 +5878,7 @@ static bin_tag_t read_token (MIR_context_t ctx, token_attr_t *attr) {
     REP3 (TAG_CASE, ALIAS_MEM_DISP_INDEX, ALIAS_MEM_BASE_INDEX, ALIAS_MEM_DISP_BASE_INDEX)
     break;
     REP8 (TAG_CASE, TI8, TU8, TI16, TU16, TI32, TU32, TI64, TU64)
-    REP5 (TAG_CASE, TF, TD, TP, TV, TRBLOCK)
+    REP6 (TAG_CASE, TF, TD, TLD, TV128, TP, TRBLOCK)
     attr->t = (MIR_type_t) (c - TAG_TI8) + MIR_T_I8;
     break;
   default:
@@ -6312,6 +6815,7 @@ static MIR_type_t str2type (const char *type_name) {
   if (strcmp (type_name, "f") == 0) return MIR_T_F;
   if (strcmp (type_name, "d") == 0) return MIR_T_D;
   if (strcmp (type_name, "ld") == 0) return MIR_T_LD;
+  if (strcmp (type_name, "v128") == 0) return MIR_T_V128;
   if (strcmp (type_name, "p") == 0) return MIR_T_P;
   if (strcmp (type_name, "i32") == 0) return MIR_T_I32;
   if (strcmp (type_name, "u32") == 0) return MIR_T_U32;
@@ -6344,7 +6848,7 @@ static MIR_type_t str2type (const char *type_name) {
      aliases :  [':' [name] [':' name] ]
 */
 
-void MIR_scan_string (MIR_context_t ctx, const char *str) {
+static void scan_mir_string (MIR_context_t ctx, const char *str, int allow_uses) {
   token_t t;
   const char *name;
   MIR_module_t module = NULL;
@@ -6454,7 +6958,7 @@ void MIR_scan_string (MIR_context_t ctx, const char *str) {
       if (!HTAB_DO (insn_name_t, insn_name_tab, in, HTAB_FIND, el))
         scan_error (ctx, "Unknown insn %s", name);
       insn_code = el.code;
-      if (insn_code == MIR_UNSPEC || insn_code == MIR_USE || insn_code == MIR_PHI)
+      if (insn_code == MIR_UNSPEC || (insn_code == MIR_USE && !allow_uses) || insn_code == MIR_PHI)
         scan_error (ctx, "UNSPEC, USE, or PHI is not portable and can not be scanned", name);
       for (n = 0; n < (int64_t) VARR_LENGTH (label_name_t, label_names); n++) {
         label = create_label_desc (ctx, VARR_GET (label_name_t, label_names, n), TRUE);
@@ -6491,7 +6995,8 @@ void MIR_scan_string (MIR_context_t ctx, const char *str) {
           } else if (lref_p) {
             op = MIR_new_label_op (ctx, create_label_desc (ctx, name, FALSE));
           } else if (!module_p && !end_module_p && !end_func_p
-                     && (((MIR_branch_code_p (insn_code) || insn_code == MIR_PRBEQ
+                     && (((MIR_branch_code_p (insn_code) || insn_code == MIR_FAULT_STORE
+                           || insn_code == MIR_PRBEQ
                            || insn_code == MIR_PRBNE)
                           && VARR_LENGTH (MIR_op_t, scan_insn_ops) == 0)
                          || (insn_code == MIR_LADDR && VARR_LENGTH (MIR_op_t, scan_insn_ops) == 1)
@@ -6512,7 +7017,7 @@ void MIR_scan_string (MIR_context_t ctx, const char *str) {
         if (type == MIR_T_BOUND)
           scan_error (ctx, "Unknown type %s", name);
         else if ((global_p || local_p) && type != MIR_T_I64 && type != MIR_T_F && type != MIR_T_D
-                 && type != MIR_T_LD)
+                 && type != MIR_T_LD && type != MIR_T_V128)
           scan_error (ctx, "wrong type %s for local/global var", name);
         op = MIR_new_mem_op (ctx, type, 0, 0, 0, 1);
         if (proto_p || func_p || global_p || local_p) {
@@ -6860,6 +7365,12 @@ void MIR_scan_string (MIR_context_t ctx, const char *str) {
     MIR_get_error_func (ctx) (MIR_syntax_error, VARR_ADDR (char, error_msg_buf));
 }
 
+void MIR_scan_string (MIR_context_t ctx, const char *str) { scan_mir_string (ctx, str, FALSE); }
+
+void MIR_scan_string_with_uses (MIR_context_t ctx, const char *str) {
+  scan_mir_string (ctx, str, TRUE);
+}
+
 static void scan_init (MIR_context_t ctx) {
   insn_name_t in, el;
   size_t i;
@@ -6938,18 +7449,16 @@ void _MIR_dump_code (const char *name, uint8_t *code, size_t code_len) {
            cfname, cfname, cfname, cfname, cfname);
 #endif
 #else
-  sprintf (bfname, "_mir_%lu.bin", (unsigned long) getpid ());
-  if ((bf = fopen (bfname, "wb")) == NULL) return;
-  fprintf (f, "void code (void) {}\n");
-  for (i = 0; i < code_len; i++) fputc (code[i], bf);
-  fclose (f);
+  sprintf (bfname, "_mir_%lu.s", (unsigned long) getpid ());
+  fclose (f); remove (cfname);
+  if ((bf = fopen (bfname, "w")) == NULL) return;
+  fprintf (bf, ".text\n.byte ");
+  for (i = 0; i < code_len; i++) fprintf (bf, "%s0x%x", i ? "," : "", code[i]);
+  fprintf (bf, "\n");
   fclose (bf);
   sprintf (command,
-           "gcc -c -o %s.o %s 2>&1 && objcopy --update-section .text=%s %s.o && objdump "
-           "--adjust-vma=0x%llx -d %s.o; rm -f "
-           "%s.o %s %s",
-           cfname, cfname, bfname, cfname, (unsigned long long) code, cfname, cfname, cfname,
-           bfname);
+           "clang -c -o %s.o %s 2>&1 && llvm-objdump -d %s.o",
+           bfname, bfname, bfname);
 #endif
   fprintf (stderr, "%s\n", command);
   if ((f = popen (command, "r")) == NULL) return;
