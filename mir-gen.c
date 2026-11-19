@@ -444,6 +444,7 @@ struct bb {
   DLIST (out_edge_t) out_edges;
   DLIST (bb_insn_t) bb_insns;
   unsigned char call_p;        /* used in mem avail calculation, true if there is a call in BB */
+  unsigned char mem_barrier_p;
   unsigned char flag;          /* used in different calculation */
   unsigned char reachable_p;   /* reachable if its label is used as value */
   bitmap_t in, out, gen, kill; /* var bitmaps for different data flow problems */
@@ -814,7 +815,7 @@ static bb_t create_bb (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   DLIST_INIT (bb_insn_t, bb->bb_insns);
   DLIST_INIT (in_edge_t, bb->in_edges);
   DLIST_INIT (out_edge_t, bb->out_edges);
-  bb->call_p = bb->flag = bb->reachable_p = FALSE;
+  bb->call_p = bb->mem_barrier_p = bb->flag = bb->reachable_p = FALSE;
   bb->in = bitmap_create2 (alloc, DEFAULT_INIT_BITMAP_BITS_NUM);
   bb->out = bitmap_create2 (alloc, DEFAULT_INIT_BITMAP_BITS_NUM);
   bb->gen = bitmap_create2 (alloc, DEFAULT_INIT_BITMAP_BITS_NUM);
@@ -3493,7 +3494,7 @@ static int mem_av_trans_func (gen_ctx_t gen_ctx, bb_t bb) {
 
   bitmap_copy (prev_mem_av_out, bb->mem_av_out);
   bitmap_copy (bb->mem_av_out, bb->gen);
-  if (!bb->call_p) {
+  if (!bb->call_p && !bb->mem_barrier_p) {
     FOREACH_BITMAP_BIT (bi, bb->mem_av_in, nel) {
       alias_p = FALSE;
       insn = VARR_GET (mem_expr_t, mem_exprs, nel)->insn;
@@ -3548,6 +3549,7 @@ static void calculate_memory_availability (gen_ctx_t gen_ctx) {
   for (bb_t bb = DLIST_HEAD (bb_t, curr_cfg->bbs); bb != NULL; bb = DLIST_NEXT (bb_t, bb)) {
     DEBUG (2, { fprintf (debug_file, "  BB%lu:\n", (unsigned long) bb->index); });
     bitmap_clear (bb->gen);
+    bb->mem_barrier_p = FALSE;
     for (bb_insn_t bb_insn = DLIST_HEAD (bb_insn_t, bb->bb_insns); bb_insn != NULL;
          bb_insn = DLIST_NEXT (bb_insn_t, bb_insn)) {
       MIR_insn_t insn = bb_insn->insn;
@@ -3556,6 +3558,8 @@ static void calculate_memory_availability (gen_ctx_t gen_ctx) {
 
       if (mem_clobber_insn_p (insn)) { /* ??? improving */
         bitmap_clear (bb->gen);
+        /* A va_* insn writes the va_list: BB passes nothing, as a BB with a call does. */
+        if (!MIR_call_code_p (insn->code)) bb->mem_barrier_p = TRUE;
         continue;
       }
       if (!move_code_p (insn->code)) continue;
