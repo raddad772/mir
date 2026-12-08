@@ -1161,6 +1161,8 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
     REP4 (LAB_EL, MIR_VINSV32, MIR_VFROMI32, MIR_VFROMI64, MIR_VMOVI32);
     LAB_EL (MIR_FPCTL);
     REP3 (LAB_EL, MIR_BSWAP16, MIR_BSWAP32, MIR_BSWAP64);
+    REP4 (LAB_EL, MIR_CLZ, MIR_CLZS, MIR_UMULH, MIR_SMULH);
+    LAB_EL (MIR_FENCE);
     return;
   }
 #undef REP_SEP
@@ -2872,6 +2874,17 @@ common_addr:;
   SCASE (MIR_BSWAP16, 2, *get_uop (bp, ops) = __builtin_bswap16 ((uint16_t) *get_uop (bp, ops + 1)));
   SCASE (MIR_BSWAP32, 2, *get_uop (bp, ops) = __builtin_bswap32 ((uint32_t) *get_uop (bp, ops + 1)));
   SCASE (MIR_BSWAP64, 2, *get_uop (bp, ops) = __builtin_bswap64 (*get_uop (bp, ops + 1)));
+  SCASE (MIR_CLZ, 2, {
+    uint64_t v = *get_uop (bp, ops + 1);
+    *get_uop (bp, ops) = v ? __builtin_clzll (v) : 64;
+  });
+  SCASE (MIR_CLZS, 2, {
+    uint32_t v = (uint32_t) *get_uop (bp, ops + 1);
+    *get_uop (bp, ops) = v ? __builtin_clz (v) : 32;
+  });
+  SCASE (MIR_UMULH, 3, *get_uop (bp, ops) = (uint64_t) (((unsigned __int128) *get_uop (bp, ops + 1) * *get_uop (bp, ops + 2)) >> 64));
+  SCASE (MIR_FENCE, 0, __atomic_thread_fence (__ATOMIC_SEQ_CST));
+  SCASE (MIR_SMULH, 3, *get_iop (bp, ops) = (int64_t) (((__int128) *get_iop (bp, ops + 1) * *get_iop (bp, ops + 2)) >> 64));
   CASE (IC_MOVI, 2) {
     int64_t *r = get_iop (bp, ops), imm = get_i (ops + 1);
     *r = imm;

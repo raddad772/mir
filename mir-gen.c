@@ -3924,6 +3924,7 @@ static int fixed_place_insn_p (MIR_insn_t insn) {
           || insn->code == MIR_BSTART || insn->code == MIR_BEND || insn->code == MIR_VA_START
           || insn->code == MIR_VA_ARG || insn->code == MIR_VA_BLOCK_ARG
           || insn->code == MIR_VA_END || insn->code == MIR_USE || insn->code == MIR_SFENCE
+          || insn->code == MIR_FENCE
           || (insn->code >= MIR_F32ADD && insn->code <= MIR_I32X2TOF32)
           || pstate_insn_p (insn));
 }
@@ -5232,7 +5233,7 @@ static void make_live_from_mem (gen_ctx_t gen_ctx, MIR_op_t *mem_ref, bitmap_t g
 
 static int async_memory_use_p (MIR_insn_t insn) {
   if (insn->code == MIR_FAULT_STORE) return TRUE;
-  if (insn->code == MIR_SFENCE) return TRUE;
+  if (insn->code == MIR_SFENCE || insn->code == MIR_FENCE) return TRUE;
   if (insn->code != MIR_USE || insn->nops == 0) return FALSE;
   return ((insn->ops[0].mode == MIR_OP_UINT && insn->ops[0].u.u == MIR_USE_ASYNC_MEMORY)
           || (insn->ops[0].mode == MIR_OP_INT

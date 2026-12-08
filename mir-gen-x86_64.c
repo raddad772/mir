@@ -948,7 +948,7 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       protect = 1u << CX_HARD_REG;
     } else if (code == MIR_DIV || code == MIR_UDIV || code == MIR_DIVS || code == MIR_UDIVS
                || code == MIR_MOD || code == MIR_UMOD || code == MIR_MODS || code == MIR_UMODS
-               || code == MIR_UMULO || code == MIR_UMULOS) {
+               || code == MIR_UMULO || code == MIR_UMULOS || code == MIR_UMULH || code == MIR_SMULH) {
       protect = (1u << AX_HARD_REG) | (1u << DX_HARD_REG);
     }
     MIR_reg_t early1, early2;
@@ -1178,7 +1178,9 @@ static void target_machinize (gen_ctx_t gen_ctx) {
     case MIR_MOD:
     case MIR_UMOD:
     case MIR_MODS:
-    case MIR_UMODS: {
+    case MIR_UMODS:
+    case MIR_UMULH:
+    case MIR_SMULH: {
       /* Divide uses ax/dx as operands: */
       MIR_op_t areg_op = _MIR_new_var_op (ctx, AX_HARD_REG);
       MIR_op_t dreg_op = _MIR_new_var_op (ctx, DX_HARD_REG);
@@ -1833,6 +1835,11 @@ static struct pattern patterns[] = {
   {MIR_BSWAP16, "r 0", "Y 0F C8 +0; Y C1 /5 R0 v10", 0}, /* bswap r32; shr r32,16 */
   {MIR_BSWAP32, "r 0", "Y 0F C8 +0", 0},                 /* bswap r32 */
   {MIR_BSWAP64, "r 0", "X 0F C8 +0", 0},                 /* bswap r64 */
+  {MIR_CLZ, "r r", "F3 X 0F BD r0 R1", 0},               /* lzcnt r0,r1 (LZCNT: Haswell on) */
+  {MIR_CLZS, "r r", "F3 Y 0F BD r0 R1", 0},              /* lzcnt r0d,r1d */
+  {MIR_UMULH, "h2 h0 r", "X F7 /4 R2", 0},               /* mul r2: rdx:rax = rax * r2 */
+  {MIR_SMULH, "h2 h0 r", "X F7 /5 R2", 0},               /* imul r2 */
+  {MIR_FENCE, "", "0F AE F0", 0},                        /* mfence */
 
 #define MMX_DOP(ICODE, OPCODE) {ICODE, "r 0 r", "66 Y 0F " OPCODE " r0 R2", 0}
   MMX_DOP (MIR_MMX_PADDUSW, "DD"),
@@ -2195,7 +2202,7 @@ static void target_get_early_clobbered_hard_regs (MIR_insn_t insn, MIR_reg_t *hr
   *hr1 = *hr2 = MIR_NON_VAR;
   if (code == MIR_DIV || code == MIR_UDIV || code == MIR_DIVS || code == MIR_UDIVS
       || code == MIR_MOD || code == MIR_UMOD || code == MIR_MODS || code == MIR_UMODS
-      || code == MIR_UMULO || code == MIR_UMULOS) {
+      || code == MIR_UMULO || code == MIR_UMULOS || code == MIR_UMULH || code == MIR_SMULH) {
     *hr1 = DX_HARD_REG;
   } else if (code == MIR_FEQ || code == MIR_FNE || code == MIR_DEQ || code == MIR_DNE
              || code == MIR_LDEQ || code == MIR_LDNE) {

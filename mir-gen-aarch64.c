@@ -1889,6 +1889,11 @@ static const struct pattern patterns[] = {
   {MIR_BSWAP16, "r r", "5ac00400:fffffc00 rd0 rn1; 53003c00:fffffc00 rd0 rn0"}, /* rev16 Wd,Wn; uxth */
   {MIR_BSWAP32, "r r", "5ac00800:fffffc00 rd0 rn1"},    /* rev Wd,Wn */
   {MIR_BSWAP64, "r r", "dac00c00:fffffc00 rd0 rn1"},    /* rev Xd,Xn */
+  {MIR_CLZ, "r r", "dac01000:fffffc00 rd0 rn1"},       /* clz Xd,Xn */
+  {MIR_CLZS, "r r", "5ac01000:fffffc00 rd0 rn1"},      /* clz Wd,Wn */
+  {MIR_UMULH, "r r r", "9bc07c00:ffe0fc00 rd0 rn1 rm2"}, /* umulh Xd,Xn,Xm */
+  {MIR_SMULH, "r r r", "9b407c00:ffe0fc00 rd0 rn1 rm2"}, /* smulh Xd,Xn,Xm */
+  {MIR_FENCE, "", "d5033bbf:ffffffff"},                 /* dmb ish */
 
   {MIR_EXT8, "r r", "93401c00:fffffc00 rd0 rn1"},  /* sxtb rd, wn */
   {MIR_EXT16, "r r", "93403c00:fffffc00 rd0 rn1"}, /* sxth rd, wn */

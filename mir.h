@@ -280,6 +280,10 @@ typedef enum {
   /* Byte order reversed: the low 2, 4 or 8 bytes, the result zero-extended (a big-endian guest's
      loads and stores). */
   REP3 (INSN_EL, BSWAP16, BSWAP32, BSWAP64),
+  /* Leading zeros of the 64-bit value (CLZ) or of its low 32 bits (CLZS): 64 or 32 for 0. The high
+     64 bits of a 128-bit product, unsigned (UMULH) or signed (SMULH). */
+  REP4 (INSN_EL, CLZ, CLZS, UMULH, SMULH),
+  INSN_EL (FENCE), /* A full memory barrier (dmb ish, mfence). */
   INSN_EL (INVALID_INSN),
   INSN_EL (INSN_BOUND), /* Should be the last  */
 } MIR_insn_code_t;
