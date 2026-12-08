@@ -277,6 +277,9 @@ typedef enum {
                                                                 one an AArch64 MOVI or MVNI
                                                                 encodes */
   INSN_EL (FPCTL),                                           /* dst: the FP control word */
+  /* Byte order reversed: the low 2, 4 or 8 bytes, the result zero-extended (a big-endian guest's
+     loads and stores). */
+  REP3 (INSN_EL, BSWAP16, BSWAP32, BSWAP64),
   INSN_EL (INVALID_INSN),
   INSN_EL (INSN_BOUND), /* Should be the last  */
 } MIR_insn_code_t;

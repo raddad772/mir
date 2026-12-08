@@ -96,7 +96,7 @@ static const MIR_insn_code_t target_io_dup_op_insn_codes[] = {
   MIR_DDIV,  MIR_LDDIV, MIR_AND,    MIR_ANDS,       MIR_OR,    MIR_ORS,   MIR_XOR,   MIR_XORS,
   MIR_LSH,   MIR_LSHS,  MIR_RSH,    MIR_RSHS,       MIR_URSH,  MIR_URSHS, MIR_NEG,   MIR_NEGS,
   MIR_FNEG,  MIR_DNEG,  MIR_LDNEG,  MIR_ADDO,       MIR_ADDOS, MIR_SUBO,  MIR_SUBOS, MIR_MULO,
-  MIR_MULOS, MIR_UMULO, MIR_UMULOS,
+  MIR_MULOS, MIR_UMULO, MIR_UMULOS, MIR_BSWAP16, MIR_BSWAP32, MIR_BSWAP64,
   /* SSE2: destructive destinations, unlike AArch64. */
   MIR_MMX_PADDUSW, MIR_MMX_PADDW, MIR_MMX_PADDD, MIR_MMX_PMULHW,
   MIR_MMX_PMADDWD, MIR_MMX_PUNPCKLWD, MIR_MMX_PUNPCKLDQ, MIR_MMX_PAND,
@@ -1830,6 +1830,9 @@ static struct pattern patterns[] = {
   {MIR_VUSHR64I, "r 0 X", "@v128", 0},
   {MIR_VSSHR64I, "r 0 X", "@v128", 0},
   {MIR_FPCTL, "r", "@v128", 0},
+  {MIR_BSWAP16, "r 0", "Y 0F C8 +0; Y C1 /5 R0 v10", 0}, /* bswap r32; shr r32,16 */
+  {MIR_BSWAP32, "r 0", "Y 0F C8 +0", 0},                 /* bswap r32 */
+  {MIR_BSWAP64, "r 0", "X 0F C8 +0", 0},                 /* bswap r64 */
 
 #define MMX_DOP(ICODE, OPCODE) {ICODE, "r 0 r", "66 Y 0F " OPCODE " r0 R2", 0}
   MMX_DOP (MIR_MMX_PADDUSW, "DD"),

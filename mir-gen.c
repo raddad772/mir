@@ -2487,8 +2487,15 @@ static void remove_ssa_edge (gen_ctx_t gen_ctx, ssa_edge_t ssa_edge) {
     op_ref->data = ssa_edge->next_use;
   }
   if (ssa_edge->next_use != NULL) ssa_edge->next_use->prev_use = ssa_edge->prev_use;
-  gen_assert (ssa_edge->use->insn->ops[ssa_edge->use_op_num].data == ssa_edge);
-  ssa_edge->use->insn->ops[ssa_edge->use_op_num].data = NULL;
+  /* A memory operand with a base and an index var has an edge for each, its data recording only
+     the one added last (ssa_combine's add_ssa_edge_dup): removing the other leaves the record.
+     (A global tied to a hard reg as the base and a local as the index met this in debug builds,
+     undo_build_ssa freeing the global's fake def first.) */
+  MIR_op_t *use_op = &ssa_edge->use->insn->ops[ssa_edge->use_op_num];
+  if (use_op->data == ssa_edge)
+    use_op->data = NULL;
+  else
+    gen_assert (use_op->mode == MIR_OP_VAR_MEM);
   free_ssa_edge (gen_ctx, ssa_edge);
 }
 

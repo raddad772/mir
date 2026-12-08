@@ -1160,6 +1160,7 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
     REP6 (LAB_EL, MIR_VADD64, MIR_VSUB64, MIR_VCMGT64, MIR_VSHL64I, MIR_VUSHR64I, MIR_VSSHR64I);
     REP4 (LAB_EL, MIR_VINSV32, MIR_VFROMI32, MIR_VFROMI64, MIR_VMOVI32);
     LAB_EL (MIR_FPCTL);
+    REP3 (LAB_EL, MIR_BSWAP16, MIR_BSWAP32, MIR_BSWAP64);
     return;
   }
 #undef REP_SEP
@@ -2868,6 +2869,9 @@ common_addr:;
     bp[get_i (ops)].u = v128_fpctl ();
     END_INSN;
   }
+  SCASE (MIR_BSWAP16, 2, *get_uop (bp, ops) = __builtin_bswap16 ((uint16_t) *get_uop (bp, ops + 1)));
+  SCASE (MIR_BSWAP32, 2, *get_uop (bp, ops) = __builtin_bswap32 ((uint32_t) *get_uop (bp, ops + 1)));
+  SCASE (MIR_BSWAP64, 2, *get_uop (bp, ops) = __builtin_bswap64 (*get_uop (bp, ops + 1)));
   CASE (IC_MOVI, 2) {
     int64_t *r = get_iop (bp, ops), imm = get_i (ops + 1);
     *r = imm;

@@ -609,6 +609,9 @@ static const struct insn_desc insn_descs[] = {
   {MIR_VFROMI64, "vfromi64", {MIR_OP_V128 | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_VMOVI32, "vmovi32", {MIR_OP_V128 | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_FPCTL, "fpctl", {MIR_OP_INT | OUT_FLAG, MIR_OP_BOUND}},
+  {MIR_BSWAP16, "bswap16", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_BSWAP32, "bswap32", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_BSWAP64, "bswap64", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_INVALID_INSN, "invalid-insn", {MIR_OP_BOUND}},
 };
 
