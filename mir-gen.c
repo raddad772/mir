@@ -8245,6 +8245,11 @@ static void reload_addr (gen_ctx_t gen_ctx, MIR_insn_t insn, int in_mem_op_num, 
                          MIR_reg_t base_reg) {
   MIR_context_t ctx = gen_ctx->ctx;
   MIR_op_t mem_op, temp_op1, temp_op2, *ops = insn->ops;
+  if (in_mem_op_num < 0 && out_mem_op_num < 0) {
+    fprintf (stderr, "MIR: more spilled inputs than reload registers, in %s: ",
+             curr_func_item->u.func->name);
+    MIR_output_insn (ctx, stderr, insn, curr_func_item->u.func, TRUE);
+  }
   gen_assert (in_mem_op_num >= 0 || out_mem_op_num >= 0);
   int op_num = out_mem_op_num >= 0 ? out_mem_op_num : in_mem_op_num;
   MIR_reg_t base = ops[op_num].u.var_mem.base, index = ops[op_num].u.var_mem.index;
@@ -8358,6 +8363,68 @@ static void transform_addr (gen_ctx_t gen_ctx, MIR_insn_t insn, MIR_reg_t base_r
   });
 }
 
+#ifdef TARGET_HAS_THIRD_RELOAD
+/* An insn with more spilled inputs of one class (int; FP and vector) than that class's two reload
+   registers: the last that is not also an output loaded into the class's third register first and
+   put in its place (so the usual reloads see two). */
+static void third_reload (gen_ctx_t gen_ctx, MIR_insn_t insn, MIR_reg_t base_reg,
+                          struct rewrite_data *data) {
+  MIR_context_t ctx = gen_ctx->ctx;
+  MIR_func_t func = curr_func_item->u.func;
+  size_t nops = MIR_insn_nops (ctx, insn);
+  for (int fp = 0; fp <= 1; fp++) {
+    MIR_reg_t seen[8], pick = MIR_NON_VAR;
+    int nseen = 0;
+    for (size_t i = 0; i < nops; i++) {
+      MIR_op_t *op = &insn->ops[i];
+      int out_p;
+      MIR_insn_op_mode (ctx, insn, i, &out_p);
+      MIR_reg_t vars[2];
+      int nv = 0;
+      if (op->mode == MIR_OP_VAR && !out_p) vars[nv++] = op->u.var;
+      else if (op->mode == MIR_OP_VAR_MEM) vars[nv++] = op->u.var_mem.base, vars[nv++] = op->u.var_mem.index;
+      for (int k = 0; k < nv; k++) {
+        MIR_reg_t v = vars[k];
+        if (v == MIR_NON_VAR || v <= MAX_HARD_REG || VARR_GET (MIR_reg_t, reg_renumber, v) <= MAX_HARD_REG)
+          continue;
+        MIR_type_t type = MIR_reg_type (ctx, v - MAX_HARD_REG, func);
+        if ((MIR_fp_type_p (type) || type == MIR_T_V128) != fp) continue;
+        int known = FALSE;
+        for (int j = 0; j < nseen; j++) known = known || seen[j] == v;
+        if (known) continue;
+        if (nseen < 8) seen[nseen++] = v;
+        int output = FALSE;
+        for (size_t j = 0; j < nops; j++) {
+          int o;
+          MIR_insn_op_mode (ctx, insn, j, &o);
+          output = output || (o && insn->ops[j].mode == MIR_OP_VAR && insn->ops[j].u.var == v);
+        }
+        /* (VRAW2T's and CASAL's op1 is tied to their output's register: never that one.) */
+        int tied = i == 1 && (insn->code == MIR_VRAW2T || MIR_cas_code_p (insn->code));
+        if (!output && !tied) pick = v;
+      }
+    }
+    if (nseen <= 2 || pick == MIR_NON_VAR) continue;
+    MIR_type_t type = MIR_reg_type (ctx, pick - MAX_HARD_REG, func);
+    MIR_reg_t hr = target_third_reload_hreg (type);
+    MIR_op_t mem_op;
+    add_ld_st (gen_ctx, &mem_op, VARR_GET (MIR_reg_t, reg_renumber, pick), base_reg, type2mode (type), hr,
+               FALSE, TEMP_INT_HARD_REG1, insn, FALSE);
+    if (data != NULL) update_live (pick, FALSE, data->live);
+    for (size_t i = 0; i < nops; i++) {
+      MIR_op_t *op = &insn->ops[i];
+      int out_p;
+      MIR_insn_op_mode (ctx, insn, i, &out_p);
+      if (op->mode == MIR_OP_VAR && !out_p && op->u.var == pick) op->u.var = hr;
+      else if (op->mode == MIR_OP_VAR_MEM) {
+        if (op->u.var_mem.base == pick) op->u.var_mem.base = hr;
+        if (op->u.var_mem.index == pick) op->u.var_mem.index = hr;
+      }
+    }
+  }
+}
+#endif
+
 static int rewrite_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, MIR_reg_t base_reg,
                          struct rewrite_data *data) {
   MIR_context_t ctx = gen_ctx->ctx;
@@ -8373,6 +8440,9 @@ static int rewrite_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, MIR_reg_t base_reg,
   int out_p, call_p, addr_reload_p, rld_in_num;
   int out_mem_op_num, in_mem_op_num, other_mem_op_num;
   nops = MIR_insn_nops (ctx, insn);
+#ifdef TARGET_HAS_THIRD_RELOAD
+  if (target_three_input_insn_p (insn->code)) third_reload (gen_ctx, insn, base_reg, data);
+#endif
   out_mem_op_num = in_mem_op_num = -1;
   rld_in_num = 0;
   /* Update live info, save/restore regs living across calls, and check do we need addr reload:
@@ -8527,6 +8597,13 @@ static int rewrite_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, MIR_reg_t base_reg,
       }
     }
   }
+#ifdef TARGET_HAS_THIRD_RELOAD
+  /* The third reload register is no variable's: live only within the insn (third_reload). */
+  if (data != NULL && target_three_input_insn_p (insn->code)) {
+    bitmap_clear_bit_p (data->live, target_third_reload_hreg (MIR_T_I64));
+    bitmap_clear_bit_p (data->live, target_third_reload_hreg (MIR_T_D));
+  }
+#endif
   if (insn->code == MIR_USE) {
     for (i = 0; i < nops; i++) {
       op = &insn->ops[i];

@@ -40,6 +40,9 @@ static const MIR_reg_t TEMP_LDOUBLE_HARD_REG1 = V16_HARD_REG;
 static const MIR_reg_t TEMP_LDOUBLE_HARD_REG2 = V17_HARD_REG;
 static const MIR_reg_t TEMP_V128_HARD_REG1 = V16_HARD_REG, TEMP_V128_HARD_REG2 = V17_HARD_REG;
 static const MIR_reg_t TEMP_V128_SCRATCH = V18_HARD_REG;
+/* A third reload register per class for the few 3-input insns (VRAW2T, DFMA, DFNMS: three vector
+   or FP inputs; CASAL/CASALS: two int inputs and the address): v18 (TEMP_V128_SCRATCH) and x16. */
+static const MIR_reg_t TEMP_INT_HARD_REG3 = R16_HARD_REG;
 
 /* v8-v15: AAPCS64 preserves only their low 64 bits across a call. */
 static inline int target_hard_reg_type_ok_p (MIR_reg_t hard_reg, MIR_type_t type) {
@@ -60,7 +63,7 @@ static inline int target_fixed_hard_reg_p (MIR_reg_t hard_reg) {
           || hard_reg == TEMP_FLOAT_HARD_REG1 || hard_reg == TEMP_FLOAT_HARD_REG2
           || hard_reg == TEMP_DOUBLE_HARD_REG1 || hard_reg == TEMP_DOUBLE_HARD_REG2
           || hard_reg == TEMP_LDOUBLE_HARD_REG1 || hard_reg == TEMP_LDOUBLE_HARD_REG2
-          || hard_reg == TEMP_V128_SCRATCH);
+          || hard_reg == TEMP_V128_SCRATCH || hard_reg == TEMP_INT_HARD_REG3);
 }
 
 static int target_locs_num (MIR_reg_t loc, MIR_type_t type) {

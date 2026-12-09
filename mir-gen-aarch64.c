@@ -27,6 +27,16 @@ static int target_stack_operand_insn_p (MIR_insn_t insn) {
 }
 static const MIR_reg_t LINK_HARD_REG = R30_HARD_REG;
 
+#define TARGET_HAS_THIRD_RELOAD 1
+/* The insns with three inputs of one register class (where all can be spilled, the two reload
+   registers of a class are not enough), and the third register for a type. */
+static int target_three_input_insn_p (MIR_insn_code_t code) {
+  return code == MIR_VRAW2T || code == MIR_DFMA || code == MIR_DFNMS || MIR_cas_code_p (code);
+}
+static MIR_reg_t target_third_reload_hreg (MIR_type_t type) {
+  return MIR_fp_type_p (type) || type == MIR_T_V128 ? TEMP_V128_SCRATCH : TEMP_INT_HARD_REG3;
+}
+
 #define TARGET_HAS_NATIVE_SEAMS 1
 static int target_seam_call_p (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   return curr_func_item->u.func->aarch64_preserve_none_p && curr_func_item->u.func->jret_p
