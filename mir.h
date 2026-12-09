@@ -292,6 +292,15 @@ typedef enum {
   /* Fused (one rounding): DFMA op1 * op2 + op3, DFNMS op1 * op2 - op3. DRINTI: to an integral
      value in the current rounding mode (AArch64 frinti). */
   REP3 (INSN_EL, DFMA, DFNMS, DRINTI),
+  /* Raw AArch64 NEON, for a frontend that knows the instruction it wants: the last operand (an
+     immediate) is the instruction with its register fields zero; MIR allocates the registers and
+     fills Rd, Rn and Rm. VRAW0 d (movi); VRAW1 d,a; VRAW2 d,a,b; VRAW1T and VRAW2T, whose
+     destination is also read (op1 is op0 coming in: ins, bsl, mla); VRAWTOI an int from a vector
+     (umov, smov); VRAWFROMI a vector from an int (dup); VRAWFROMIT an int into a vector the
+     instruction also reads (ins Vd.s[i],Wn). Pure: no memory, no FP state but the rounding mode. */
+  REP4 (INSN_EL, VRAW0, VRAW1, VRAW2, VRAW1T),
+  REP4 (INSN_EL, VRAW2T, VRAWTOI, VRAWFROMI, VRAWFROMIT),
+  INSN_EL (FPCTLSET), /* the FP control word from an int (AArch64 msr fpcr), kept in place */
   INSN_EL (INVALID_INSN),
   INSN_EL (INSN_BOUND), /* Should be the last  */
 } MIR_insn_code_t;
@@ -643,6 +652,11 @@ static inline int MIR_branch_code_p (MIR_insn_code_t code) {
 static inline int MIR_any_branch_code_p (MIR_insn_code_t code) {
   return (MIR_branch_code_p (code) || code == MIR_JMPI || code == MIR_SWITCH
           || code == MIR_FAULT_STORE);
+}
+
+/* The raw NEON insns: their last operand is the instruction's encoding (an immediate). */
+static inline int MIR_vraw_code_p (MIR_insn_code_t code) {
+  return code >= MIR_VRAW0 && code <= MIR_VRAWFROMIT;
 }
 
 /* The compare-and-swap insns: a memory operand (op3) that is read and written in place. */

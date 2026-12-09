@@ -253,6 +253,11 @@ static void generate_icode (MIR_context_t ctx, MIR_item_t func_item) {
     case MIR_CASALS:
       MIR_get_error_func (ctx) (MIR_invalid_insn_error, "casal is not interpretable");
       break;
+    case MIR_VRAW0: case MIR_VRAW1: case MIR_VRAW2: case MIR_VRAW1T:
+    case MIR_VRAW2T: case MIR_VRAWTOI: case MIR_VRAWFROMI: case MIR_VRAWFROMIT:
+    case MIR_FPCTLSET:
+      MIR_get_error_func (ctx) (MIR_invalid_insn_error, "a raw NEON insn is not interpretable");
+      break;
     case MIR_STENCIL_CONST:
       push_insn_start (interp_ctx, IC_MOVI, insn);
       v.i = get_reg (ops[0], &max_nreg);

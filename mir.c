@@ -622,6 +622,15 @@ static const struct insn_desc insn_descs[] = {
   {MIR_DFMA, "dfma", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_BOUND}},
   {MIR_DFNMS, "dfnms", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_BOUND}},
   {MIR_DRINTI, "drinti", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_BOUND}},
+  {MIR_VRAW0, "vraw0", {MIR_OP_V128 | OUT_FLAG, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VRAW1, "vraw1", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VRAW2, "vraw2", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VRAW1T, "vraw1t", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VRAW2T, "vraw2t", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_V128, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VRAWTOI, "vrawtoi", {MIR_OP_INT | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VRAWFROMI, "vrawfromi", {MIR_OP_V128 | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_VRAWFROMIT, "vrawfromit", {MIR_OP_V128 | OUT_FLAG, MIR_OP_V128, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_FPCTLSET, "fpctlset", {MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_INVALID_INSN, "invalid-insn", {MIR_OP_BOUND}},
 };
 
@@ -3720,7 +3729,8 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
           || code == MIR_VUSHR64I || code == MIR_VSSHR64I || code == MIR_VEXT32)
          && nop == 2)
        || (code == MIR_VMOVI32 && nop == 1)
-       || ((code == MIR_VSHUF32 || code == MIR_VINS32 || code == MIR_VINSV32) && nop == 3))
+       || ((code == MIR_VSHUF32 || code == MIR_VINS32 || code == MIR_VINSV32) && nop == 3)
+       || (MIR_vraw_code_p (code) && nop == insn->nops - 1))
       && (op->mode == MIR_OP_INT || op->mode == MIR_OP_UINT))
     return;
   switch (op->mode) {

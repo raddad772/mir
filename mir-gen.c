@@ -3911,7 +3911,8 @@ static int pstate_insn_p (MIR_insn_t insn) {
 
 static int v128_fp_env_code_p (MIR_insn_code_t code) {
   return (code >= MIR_VFADD32 && code <= MIR_VFSQRT32S) || code == MIR_VSCVTF32
-         || code == MIR_VFRINTX32 || code == MIR_FPCTL;
+         || code == MIR_VFRINTX32 || code == MIR_FPCTL || code == MIR_FPCTLSET
+         || MIR_vraw_code_p (code); /* a raw insn may round: kept where the frontend put it */
 }
 
 static int fixed_place_insn_p (MIR_insn_t insn) {

@@ -114,6 +114,7 @@ static const MIR_insn_code_t target_io_dup_op_insn_codes[] = {
   MIR_BFI8_0, MIR_BFI8_8, MIR_BFI8_16, MIR_BFI8_24, MIR_BFI8_32, MIR_BFI16_0,
   MIR_VBSL, MIR_VFADD32S, MIR_VFSUB32S, MIR_VFMUL32S, MIR_VFDIV32S, MIR_VFSQRT32S,
   MIR_VINSLO64, MIR_VINSHI64, MIR_VINSLOD, MIR_VINS32, MIR_VINSV32, MIR_CASAL, MIR_CASALS,
+  MIR_VRAW1T, MIR_VRAW2T, MIR_VRAWFROMIT,
   MIR_INSN_BOUND};
 
 static MIR_insn_code_t get_ext_code (MIR_type_t type) {
@@ -1573,6 +1574,7 @@ struct pattern {
        base register, no index and an unscaled displacement -256..255 (ldur/stur)
      Q[0-3] - memory of integer of given size with a base register only (no index or
        displacement: the atomics' [Xn])
+     J - any integer immediate (a raw insn's encoding)
      Mf - memory of float
      Md - memory of double
      Mld - memory of long double
@@ -1612,6 +1614,7 @@ struct pattern {
      U = 1st or 2nd operand is (8-,16-,32-,64-bit) mem with base, unscaled imm9 disp [12..20]
      Q = the insn's memory operand (any position), its base register in rn [5..9] (not B: a hex
          digit starts an opcode)
+     J<n> = operand n's value ORed into the instruction (a raw insn's encoding)
      S - immr[16..21]  for right shift SR/Sr
      SL, Sl - immr[16..21] and imms[10..15] for left shift SL/Sl
 
@@ -1913,6 +1916,15 @@ static const struct pattern patterns[] = {
   {MIR_FENCE, "", "d5033bbf:ffffffff"},                 /* dmb ish */
   {MIR_DFMA, "r r r r", "1f400000:ffe08000 vd0 vn1 vm2 va3"},  /* fmadd Dd,Dn,Dm,Da */
   {MIR_DFNMS, "r r r r", "1f608000:ffe08000 vd0 vn1 vm2 va3"}, /* fnmsub Dd,Dn,Dm,Da: n*m-a */
+  {MIR_FPCTLSET, "r", "d51b4400:ffffffe0 rd0"},          /* msr fpcr,Xt */
+  {MIR_VRAW0, "r J", "00000000:00000000 vd0 J1"},
+  {MIR_VRAW1, "r r J", "00000000:00000000 vd0 vn1 J2"},
+  {MIR_VRAW2, "r r r J", "00000000:00000000 vd0 vn1 vm2 J3"},
+  {MIR_VRAW1T, "r 0 r J", "00000000:00000000 vd0 vn2 J3"},
+  {MIR_VRAW2T, "r 0 r r J", "00000000:00000000 vd0 vn2 vm3 J4"},
+  {MIR_VRAWTOI, "r r J", "00000000:00000000 rd0 vn1 J2"},
+  {MIR_VRAWFROMI, "r r J", "00000000:00000000 vd0 rn1 J2"},
+  {MIR_VRAWFROMIT, "r 0 r J", "00000000:00000000 vd0 rn2 J3"},
   {MIR_DRINTI, "r r", "1e67c000:fffffc00 vd0 vn1"},    /* frinti Dd,Dn */
   {MIR_CASAL, "r 0 r Q3", "c8e0fc00:ffe0fc00 rm0 rd2 Q"}, /* casal Xs,Xt,[Xn] (Xs: op0 = op1) */
   {MIR_CASALS, "r 0 r Q2", "88e0fc00:ffe0fc00 rm0 rd2 Q"}, /* casal Ws,Wt,[Xn] */
@@ -2828,6 +2840,9 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
       }
       break;
     }
+    case 'J': /* a raw insn's encoding */
+      if (op.mode != MIR_OP_INT && op.mode != MIR_OP_UINT) return FALSE;
+      break;
     case 'W':
     case 'w': /* VMOVI32's lane value, as MOVI's (W) or MVNI's (w) */
       if (op.mode != MIR_OP_INT && op.mode != MIR_OP_UINT) return FALSE;
@@ -3075,6 +3090,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
     int laneimm = -1;
     uint32_t laneimm_mask = 0;
     int logical = -1;
+    uint32_t raw_encoding = 0;
     MIR_op_t op;
     int label_ref_num = -1, switch_table_addr_p = FALSE;
     int memory_word_p = FALSE;
@@ -3301,6 +3317,14 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         laneimm_mask = (7u << 16) | (0xfu << 12) | (0x1fu << 5);
         break;
       }
+      case 'J': { /* a raw insn's encoding, its register fields zero */
+        ch = *++p;
+        gen_assert ('0' <= ch && ch <= '9' && (unsigned) (ch - '0') < insn->nops);
+        op = insn->ops[ch - '0'];
+        gen_assert (op.mode == MIR_OP_INT || op.mode == MIR_OP_UINT);
+        raw_encoding = (uint32_t) op.u.u;
+        break;
+      }
       case 'Y': { /* lane fields: imm5 (bits 16-20) and, for an element INS, imm4 (11-14) */
         unsigned n, lane, src;
         ch = *++p;
@@ -3355,6 +3379,11 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
       }
     }
 
+    if (raw_encoding != 0) {
+      gen_assert ((raw_encoding & ((rd >= 0 ? 0x1fu : 0) | (rn >= 0 ? 0x1fu << 5 : 0)
+                                   | (rm >= 0 ? 0x1fu << 16 : 0))) == 0);
+      opcode |= raw_encoding;
+    }
     if (rd >= 0) {
       gen_assert (rd <= 31);
       opcode |= rd;
