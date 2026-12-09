@@ -113,7 +113,7 @@ static const int reg_save_area_size = 8 * 8 + 8 * 16;
 static const MIR_insn_code_t target_io_dup_op_insn_codes[] = {
   MIR_BFI8_0, MIR_BFI8_8, MIR_BFI8_16, MIR_BFI8_24, MIR_BFI8_32, MIR_BFI16_0,
   MIR_VBSL, MIR_VFADD32S, MIR_VFSUB32S, MIR_VFMUL32S, MIR_VFDIV32S, MIR_VFSQRT32S,
-  MIR_VINSLO64, MIR_VINSHI64, MIR_VINSLOD, MIR_VINS32, MIR_VINSV32,
+  MIR_VINSLO64, MIR_VINSHI64, MIR_VINSLOD, MIR_VINS32, MIR_VINSV32, MIR_CASAL, MIR_CASALS,
   MIR_INSN_BOUND};
 
 static MIR_insn_code_t get_ext_code (MIR_type_t type) {
@@ -1009,11 +1009,24 @@ static void translate_native_seam (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   for (unsigned r = 0; r < 64; ++r)
     if (bitmap_bit_p (seam_call_hard_regs, r)) mask &= ~(UINT64_C (1) << r);
   uint8_t *thunk = native_seam_thunk (gen_ctx, mask, call->wide & mask, call->stack_args);
+  MIR_func_t seam_func = curr_func_item->u.func;
+  if (seam_func->machine_code_seam_target != NULL) {
+    thunk = seam_func->machine_code_seam_target (seam_func->machine_code_seam_data, thunk);
+    if (thunk == NULL)
+      MIR_get_error_func (gen_ctx->ctx) (MIR_invalid_insn_error, "no target for a seam thunk");
+  }
   gen_assert (insn->ops[1].mode == MIR_OP_VAR && insn->ops[1].u.var < 31);
   unsigned target = insn->ops[1].u.var;
   if (target != 9) seam_word (result_code, 0xaa0003e9u | (target << 16)); /* mov x9,target */
   seam_constant (result_code, 10, (uintptr_t)thunk);
+  /* The thunk copies stack args from its entry sp: a push here would move them, so only with none. */
+  const int keep_lr = curr_func_item->u.func->aarch64_seam_keeps_lr_p;
+  if (keep_lr && call->stack_args != 0)
+    MIR_get_error_func (gen_ctx->ctx) (MIR_invalid_insn_error,
+                                       "a seam call keeping x30 cannot pass stack arguments");
+  if (keep_lr) seam_word (result_code, 0xf81f0ffeu); /* str x30,[sp,#-16]! */
   seam_word (result_code, 0xd63f0140u); /* blr x10 */
+  if (keep_lr) seam_word (result_code, 0xf84107feu); /* ldr x30,[sp],#16 */
 }
 
 static MIR_disp_t target_get_stack_slot_offset (gen_ctx_t gen_ctx, MIR_type_t type MIR_UNUSED,
@@ -1558,6 +1571,8 @@ struct pattern {
        memory with immediate offset:
      U[0-3] - memory of signed/unsigned integer of given size (Us/Uu: signed/unsigned load) with a
        base register, no index and an unscaled displacement -256..255 (ldur/stur)
+     Q[0-3] - memory of integer of given size with a base register only (no index or
+       displacement: the atomics' [Xn])
      Mf - memory of float
      Md - memory of double
      Mld - memory of long double
@@ -1595,6 +1610,8 @@ struct pattern {
      m = 1st or 2nd operand is (8-,16-,32-,64-bit) mem with base, scaled index
      M = 1st or 2nd operand is (8-,16-,32-,64-bit) mem with base, scaled imm12 disp [10..21]
      U = 1st or 2nd operand is (8-,16-,32-,64-bit) mem with base, unscaled imm9 disp [12..20]
+     Q = the insn's memory operand (any position), its base register in rn [5..9] (not B: a hex
+         digit starts an opcode)
      S - immr[16..21]  for right shift SR/Sr
      SL, Sl - immr[16..21] and imms[10..15] for left shift SL/Sl
 
@@ -1894,6 +1911,11 @@ static const struct pattern patterns[] = {
   {MIR_UMULH, "r r r", "9bc07c00:ffe0fc00 rd0 rn1 rm2"}, /* umulh Xd,Xn,Xm */
   {MIR_SMULH, "r r r", "9b407c00:ffe0fc00 rd0 rn1 rm2"}, /* smulh Xd,Xn,Xm */
   {MIR_FENCE, "", "d5033bbf:ffffffff"},                 /* dmb ish */
+  {MIR_DFMA, "r r r r", "1f400000:ffe08000 vd0 vn1 vm2 va3"},  /* fmadd Dd,Dn,Dm,Da */
+  {MIR_DFNMS, "r r r r", "1f608000:ffe08000 vd0 vn1 vm2 va3"}, /* fnmsub Dd,Dn,Dm,Da: n*m-a */
+  {MIR_DRINTI, "r r", "1e67c000:fffffc00 vd0 vn1"},    /* frinti Dd,Dn */
+  {MIR_CASAL, "r 0 r Q3", "c8e0fc00:ffe0fc00 rm0 rd2 Q"}, /* casal Xs,Xt,[Xn] (Xs: op0 = op1) */
+  {MIR_CASALS, "r 0 r Q2", "88e0fc00:ffe0fc00 rm0 rd2 Q"}, /* casal Ws,Wt,[Xn] */
 
   {MIR_EXT8, "r r", "93401c00:fffffc00 rd0 rn1"},  /* sxtb rd, wn */
   {MIR_EXT16, "r r", "93403c00:fffffc00 rd0 rn1"}, /* sxth rd, wn */
@@ -2669,7 +2691,8 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
       break;
     case 'm':
     case 'M':
-    case 'U': {
+    case 'U':
+    case 'Q': {
       MIR_type_t type, type2, type3 = MIR_T_BOUND;
       int scale, u_p, s_p;
 
@@ -2742,6 +2765,8 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
       if (start_ch == 'U'
           && (op.u.var_mem.index != MIR_NON_VAR || op.u.var_mem.disp < -256
               || op.u.var_mem.disp > 255))
+        return FALSE;
+      if (start_ch == 'Q' && (op.u.var_mem.index != MIR_NON_VAR || op.u.var_mem.disp != 0))
         return FALSE;
       break;
     }
@@ -3096,7 +3121,8 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         gen_assert (ch2 == 'd' || ch2 == 'n' || ch2 == 'm'
                     || (ch2 == 'a'
                         && (insn->code == MIR_MOD || insn->code == MIR_MODS
-                            || insn->code == MIR_UMOD || insn->code == MIR_UMODS)));
+                            || insn->code == MIR_UMOD || insn->code == MIR_UMODS
+                            || insn->code == MIR_DFMA || insn->code == MIR_DFNMS)));
         ch = *++p;
         if (start_ch == 'h') {
           reg = read_hex (&p);
@@ -3162,6 +3188,13 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         gen_assert (disp < (1 << 12));
         break;
       }
+      case 'Q':
+        memory_word_p = TRUE;
+        op = insn->ops[MIR_cas_code_p (insn->code) ? 3 : insn->ops[0].mode == MIR_OP_VAR_MEM ? 0 : 1];
+        gen_assert (op.mode == MIR_OP_VAR_MEM && op.u.var_mem.index == MIR_NON_VAR
+                    && op.u.var_mem.disp == 0);
+        rn = op.u.var_mem.base;
+        break;
       case 'U':
         memory_word_p = TRUE;
         op = insn->ops[0].mode == MIR_OP_VAR_MEM ? insn->ops[0] : insn->ops[1];
@@ -3429,7 +3462,8 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
       VARR_PUSH (pending_fault_store_t, fault_stores, site);
     }
     if (marked_mem_insn != NULL && memory_word_p) {
-      MIR_op_t mem = insn->ops[0].mode == MIR_OP_VAR_MEM ? insn->ops[0] : insn->ops[1];
+      MIR_op_t mem = MIR_cas_code_p (insn->code) ? insn->ops[3]
+                     : insn->ops[0].mode == MIR_OP_VAR_MEM ? insn->ops[0] : insn->ops[1];
       pending_code_marker_t marker = {mem.u.var_mem.code_marker - 1,
                                       VARR_LENGTH (uint8_t, result_code),
                                       mem.u.var_mem.base, marked_mem_insn};
@@ -3630,7 +3664,7 @@ static void target_emit_function (gen_ctx_t gen_ctx) {
           }
       if (marked_mem_insn != NULL && insn->code != MIR_MOV && insn->code != MIR_FMOV
           && insn->code != MIR_DMOV && insn->code != MIR_LDMOV && insn->code != MIR_VMOV
-          && insn->code != MIR_FAULT_STORE)
+          && insn->code != MIR_FAULT_STORE && !MIR_cas_code_p (insn->code))
         MIR_get_error_func (ctx) (MIR_invalid_insn_error,
                                     "marked memory access requires a direct scalar move/store");
       if (target_seam_call_p (gen_ctx, insn)) {

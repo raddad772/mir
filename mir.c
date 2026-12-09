@@ -617,6 +617,11 @@ static const struct insn_desc insn_descs[] = {
   {MIR_UMULH, "umulh", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_SMULH, "smulh", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
   {MIR_FENCE, "fence", {MIR_OP_BOUND}},
+  {MIR_CASAL, "casal", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_CASALS, "casals", {MIR_OP_INT | OUT_FLAG, MIR_OP_INT, MIR_OP_INT, MIR_OP_INT, MIR_OP_BOUND}},
+  {MIR_DFMA, "dfma", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_BOUND}},
+  {MIR_DFNMS, "dfnms", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_DOUBLE, MIR_OP_BOUND}},
+  {MIR_DRINTI, "drinti", {MIR_OP_DOUBLE | OUT_FLAG, MIR_OP_DOUBLE, MIR_OP_BOUND}},
   {MIR_INVALID_INSN, "invalid-insn", {MIR_OP_BOUND}},
 };
 
@@ -1745,6 +1750,8 @@ static MIR_item_t new_func_arr (MIR_context_t ctx, const char *name, size_t nres
   func->machine_code_len = 0;
   func->machine_code_prefix_p = FALSE;
   func->aarch64_preserve_none_p = FALSE;
+  func->aarch64_seam_keeps_lr_p = FALSE;
+  func->machine_code_seam_target = NULL;
   func->machine_code_stencil = NULL;
   func->machine_code_stencil_data = NULL;
   func->machine_code_fault_store = NULL;
@@ -3879,7 +3886,7 @@ static void simplify_op (MIR_context_t ctx, MIR_item_t func_item, MIR_insn_t ins
     mem_op.u.mem.index = 0;
     mem_op.u.mem.scale = 0;
     if ((move_p && (nop == 1 || insn->ops[1].mode == MIR_OP_REG))
-        || (code == MIR_FAULT_STORE && nop == 1)) {
+        || (code == MIR_FAULT_STORE && nop == 1) || (MIR_cas_code_p (code) && nop == 3)) {
       *op = mem_op;
     } else if (((code == MIR_VA_START && nop == 0)
                 || ((code == MIR_VA_ARG || code == MIR_VA_BLOCK_ARG) && nop == 1)

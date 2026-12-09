@@ -3924,7 +3924,7 @@ static int fixed_place_insn_p (MIR_insn_t insn) {
           || insn->code == MIR_BSTART || insn->code == MIR_BEND || insn->code == MIR_VA_START
           || insn->code == MIR_VA_ARG || insn->code == MIR_VA_BLOCK_ARG
           || insn->code == MIR_VA_END || insn->code == MIR_USE || insn->code == MIR_SFENCE
-          || insn->code == MIR_FENCE
+          || insn->code == MIR_FENCE || MIR_cas_code_p (insn->code)
           || (insn->code >= MIR_F32ADD && insn->code <= MIR_I32X2TOF32)
           || pstate_insn_p (insn));
 }
@@ -5233,7 +5233,7 @@ static void make_live_from_mem (gen_ctx_t gen_ctx, MIR_op_t *mem_ref, bitmap_t g
 
 static int async_memory_use_p (MIR_insn_t insn) {
   if (insn->code == MIR_FAULT_STORE) return TRUE;
-  if (insn->code == MIR_SFENCE || insn->code == MIR_FENCE) return TRUE;
+  if (insn->code == MIR_SFENCE || insn->code == MIR_FENCE || MIR_cas_code_p (insn->code)) return TRUE;
   if (insn->code != MIR_USE || insn->nops == 0) return FALSE;
   return ((insn->ops[0].mode == MIR_OP_UINT && insn->ops[0].u.u == MIR_USE_ASYNC_MEMORY)
           || (insn->ops[0].mode == MIR_OP_INT
@@ -5539,6 +5539,7 @@ static int loop_invariant_p (gen_ctx_t gen_ctx, loop_node_t loop, bb_insn_t bb_i
   if (bb->loop_node->parent != loop) return FALSE;
   if (pstate_insn_p (insn) || insn->code == MIR_STENCIL_CONST
       || insn->code == MIR_READ_COUNTER || insn->code == MIR_FAULT_STORE || insn->code == MIR_VMOVI32
+      || MIR_cas_code_p (insn->code)
       || v128_fp_env_code_p (insn->code)
       || MIR_any_branch_code_p (insn->code)
       || insn->code == MIR_PHI || insn->code == MIR_RET
@@ -9645,7 +9646,7 @@ static void dead_code_elimination (gen_ctx_t gen_ctx) {
       }
       if (!reg_def_p) dead_p = FALSE;
       if (dead_p && !MIR_call_code_p (insn->code) && insn->code != MIR_RET && insn->code != MIR_JRET
-          && insn->code != MIR_FAULT_STORE
+          && insn->code != MIR_FAULT_STORE && !MIR_cas_code_p (insn->code)
           && insn->code != MIR_ALLOCA && insn->code != MIR_BSTART && insn->code != MIR_BEND
           && insn->code != MIR_VA_START && insn->code != MIR_VA_ARG && insn->code != MIR_VA_END
           && !(MIR_overflow_insn_code_p (insn->code)

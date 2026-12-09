@@ -249,6 +249,10 @@ static void generate_icode (MIR_context_t ctx, MIR_item_t func_item) {
     case MIR_READ_COUNTER:
       MIR_get_error_func (ctx) (MIR_invalid_insn_error, "read_counter is not interpretable");
       break;
+    case MIR_CASAL:
+    case MIR_CASALS:
+      MIR_get_error_func (ctx) (MIR_invalid_insn_error, "casal is not interpretable");
+      break;
     case MIR_STENCIL_CONST:
       push_insn_start (interp_ctx, IC_MOVI, insn);
       v.i = get_reg (ops[0], &max_nreg);
@@ -1163,6 +1167,7 @@ static void OPTIMIZE eval (MIR_context_t ctx, func_desc_t func_desc, MIR_val_t *
     REP3 (LAB_EL, MIR_BSWAP16, MIR_BSWAP32, MIR_BSWAP64);
     REP4 (LAB_EL, MIR_CLZ, MIR_CLZS, MIR_UMULH, MIR_SMULH);
     LAB_EL (MIR_FENCE);
+    REP3 (LAB_EL, MIR_DFMA, MIR_DFNMS, MIR_DRINTI);
     return;
   }
 #undef REP_SEP
@@ -2884,6 +2889,9 @@ common_addr:;
   });
   SCASE (MIR_UMULH, 3, *get_uop (bp, ops) = (uint64_t) (((unsigned __int128) *get_uop (bp, ops + 1) * *get_uop (bp, ops + 2)) >> 64));
   SCASE (MIR_FENCE, 0, __atomic_thread_fence (__ATOMIC_SEQ_CST));
+  SCASE (MIR_DFMA, 4, *get_dop (bp, ops) = fma (*get_dop (bp, ops + 1), *get_dop (bp, ops + 2), *get_dop (bp, ops + 3)));
+  SCASE (MIR_DFNMS, 4, *get_dop (bp, ops) = fma (*get_dop (bp, ops + 1), *get_dop (bp, ops + 2), -*get_dop (bp, ops + 3)));
+  SCASE (MIR_DRINTI, 2, *get_dop (bp, ops) = nearbyint (*get_dop (bp, ops + 1)));
   SCASE (MIR_SMULH, 3, *get_iop (bp, ops) = (int64_t) (((__int128) *get_iop (bp, ops + 1) * *get_iop (bp, ops + 2)) >> 64));
   CASE (IC_MOVI, 2) {
     int64_t *r = get_iop (bp, ops), imm = get_i (ops + 1);

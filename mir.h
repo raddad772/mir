@@ -284,6 +284,14 @@ typedef enum {
      64 bits of a 128-bit product, unsigned (UMULH) or signed (SMULH). */
   REP4 (INSN_EL, CLZ, CLZS, UMULH, SMULH),
   INSN_EL (FENCE), /* A full memory barrier (dmb ish, mfence). */
+  /* Compare and swap, acquire-release: op0 = the value at the memory operand op3 (a base register,
+     no index or displacement); op2 stored there where it equals op1 (64 bits, or the low 32 bits
+     for CASALS, op0 then zero-extended). AArch64 casal; op3 may carry a code marker as a move's. */
+  INSN_EL (CASAL),
+  INSN_EL (CASALS),
+  /* Fused (one rounding): DFMA op1 * op2 + op3, DFNMS op1 * op2 - op3. DRINTI: to an integral
+     value in the current rounding mode (AArch64 frinti). */
+  REP3 (INSN_EL, DFMA, DFNMS, DRINTI),
   INSN_EL (INVALID_INSN),
   INSN_EL (INSN_BOUND), /* Should be the last  */
 } MIR_insn_code_t;
@@ -464,6 +472,9 @@ typedef struct MIR_func {
   size_t machine_code_len;
   char machine_code_prefix_p;
   char aarch64_preserve_none_p;
+  /* AArch64 preserve-none: x30 kept over each native seam call (pushed before its blr, popped
+     after), for code whose way out is a `ret` to the caller's x30 (the 360 JIT's MIR tier). */
+  char aarch64_seam_keeps_lr_p;
   void (*machine_code_stencil) (void *data, size_t code_len, size_t executable_len,
                                 const MIR_stencil_patch_t *patches, size_t count);
   void *machine_code_stencil_data;
@@ -472,6 +483,10 @@ typedef struct MIR_func {
   void *machine_code_fault_store_data;
   void (*machine_code_seam) (void *data, void *code, size_t bytes, uint64_t live, size_t stack_args);
   void *machine_code_seam_data;
+  /* Where a seam call site calls the thunk (given MIR's, with machine_code_seam_data): for code
+     copied out of the context that outlives it (MIR's thunks go with the context's code). NULL:
+     MIR's own. */
+  void *(*machine_code_seam_target) (void *data, void *thunk);
   void (*machine_code_marker) (void *data, uint64_t id, size_t offset, MIR_reg_t marker_reg,
                                MIR_insn_t marker_insn);
   void *machine_code_marker_data;
@@ -628,6 +643,11 @@ static inline int MIR_branch_code_p (MIR_insn_code_t code) {
 static inline int MIR_any_branch_code_p (MIR_insn_code_t code) {
   return (MIR_branch_code_p (code) || code == MIR_JMPI || code == MIR_SWITCH
           || code == MIR_FAULT_STORE);
+}
+
+/* The compare-and-swap insns: a memory operand (op3) that is read and written in place. */
+static inline int MIR_cas_code_p (MIR_insn_code_t code) {
+  return code == MIR_CASAL || code == MIR_CASALS;
 }
 
 static inline int MIR_addr_code_p (MIR_insn_code_t code) {
