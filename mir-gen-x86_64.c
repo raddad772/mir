@@ -1329,11 +1329,12 @@ static void dsave (gen_ctx_t gen_ctx, MIR_insn_t anchor, int disp, MIR_reg_t har
            _MIR_new_var_op (ctx, hard_reg));
 }
 
-/* A register the frame keeps for the caller: none in a preserve-none JRET function (the 360 JIT's
-   MIR tier: entered by a jump, left by one, its caller keeping what it needs). */
+/* A register the frame keeps for the caller: in a preserve-none JRET function (the 360 JIT's MIR
+   tier: entered by a jump, left by one) only rbp, which clang's preserve-none keeps (rsp and rbp):
+   the C handlers it jumps into return through frames that hold rbp. */
 static int x86_frame_preserved_reg_p (gen_ctx_t gen_ctx, MIR_reg_t reg) {
   MIR_func_t func = curr_func_item->u.func;
-  if (func->aarch64_preserve_none_p && func->jret_p) return FALSE;
+  if (func->aarch64_preserve_none_p && func->jret_p) return reg == BP_HARD_REG;
   return !target_call_used_hard_reg_p (reg, MIR_T_UNDEF);
 }
 
