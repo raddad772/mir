@@ -1179,6 +1179,19 @@ static void target_machinize (gen_ctx_t gen_ctx) {
     case MIR_UMOD:
     case MIR_MODS:
     case MIR_UMODS:
+    case MIR_CASAL:
+    case MIR_CASALS: {
+      /* lock cmpxchg: the expected value in rax, the old one back in it. */
+      MIR_op_t areg_op = _MIR_new_var_op (ctx, AX_HARD_REG);
+
+      new_insn = MIR_new_insn (ctx, MIR_MOV, areg_op, insn->ops[1]);
+      gen_add_insn_before (gen_ctx, insn, new_insn);
+      insn->ops[1] = areg_op;
+      new_insn = MIR_new_insn (ctx, MIR_MOV, insn->ops[0], areg_op);
+      gen_add_insn_after (gen_ctx, insn, new_insn);
+      insn->ops[0] = areg_op;
+      break;
+    }
     case MIR_UMULH:
     case MIR_SMULH: {
       /* Divide uses ax/dx as operands: */
@@ -1316,6 +1329,14 @@ static void dsave (gen_ctx_t gen_ctx, MIR_insn_t anchor, int disp, MIR_reg_t har
            _MIR_new_var_op (ctx, hard_reg));
 }
 
+/* A register the frame keeps for the caller: none in a preserve-none JRET function (the 360 JIT's
+   MIR tier: entered by a jump, left by one, its caller keeping what it needs). */
+static int x86_frame_preserved_reg_p (gen_ctx_t gen_ctx, MIR_reg_t reg) {
+  MIR_func_t func = curr_func_item->u.func;
+  if (func->aarch64_preserve_none_p && func->jret_p) return FALSE;
+  return !target_call_used_hard_reg_p (reg, MIR_T_UNDEF);
+}
+
 static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_regs,
                                        size_t stack_slots_num) {
   MIR_context_t ctx = gen_ctx->ctx;
@@ -1332,12 +1353,12 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
   assert (curr_func_item->item_type == MIR_func_item);
   func = curr_func_item->u.func;
   for (i = saved_hard_regs_size = 0; i <= R15_HARD_REG; i++)
-    if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+    if (x86_frame_preserved_reg_p (gen_ctx, (MIR_reg_t) i)
         && bitmap_bit_p (used_hard_regs, i))
       saved_hard_regs_size += 8;
 #ifdef _WIN32
   for (; i <= XMM15_HARD_REG; i++)
-    if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+    if (x86_frame_preserved_reg_p (gen_ctx, (MIR_reg_t) i)
         && !(gen_ctx->x86_guest_xmm && i < XMM8_HARD_REG)
         && bitmap_bit_p (used_hard_regs, i))
       saved_hard_regs_size += 16;
@@ -1376,7 +1397,9 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
   }
 #endif
   service_area_size = func->vararg_p ? reg_save_area_size : 0;
-  if (!func->jret_p) service_area_size += 8;
+  /* A preserve-none JRET function is entered as a called one is (rsp 8 mod 16): jumped to from code
+     that was called. */
+  if (!func->jret_p || func->aarch64_preserve_none_p) service_area_size += 8;
   else if (keep_fp_p) {
     service_area_size += 16;
   }
@@ -1425,7 +1448,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
   base_reg = keep_fp_p ? FP_HARD_REG : SP_HARD_REG;
 #ifdef _WIN32
   for (i = XMM0_HARD_REG; i <= XMM15_HARD_REG; i++)
-    if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+    if (x86_frame_preserved_reg_p (gen_ctx, (MIR_reg_t) i)
         && !(gen_ctx->x86_guest_xmm && i < XMM8_HARD_REG)
         && bitmap_bit_p (used_hard_regs, i)) {
       new_insn = _MIR_new_unspec_insn (ctx, 3, MIR_new_int_op (ctx, MOVDQA_CODE),
@@ -1437,7 +1460,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
     }
 #endif
   for (i = 0; i <= R15_HARD_REG; i++)
-    if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+    if (x86_frame_preserved_reg_p (gen_ctx, (MIR_reg_t) i)
         && bitmap_bit_p (used_hard_regs, i)) {
       new_insn
         = MIR_new_insn (ctx, MIR_MOV,
@@ -1453,7 +1476,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
   offset = keep_fp_p ? -bp_saved_reg_offset : (int64_t) stack_slots_size;
 #ifdef _WIN32
   for (i = XMM0_HARD_REG; i <= XMM15_HARD_REG; i++)
-    if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+    if (x86_frame_preserved_reg_p (gen_ctx, (MIR_reg_t) i)
         && !(gen_ctx->x86_guest_xmm && i < XMM8_HARD_REG)
         && bitmap_bit_p (used_hard_regs, i)) {
       new_insn = _MIR_new_unspec_insn (ctx, 3, MIR_new_int_op (ctx, MOVDQA_CODE),
@@ -1465,7 +1488,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
     }
 #endif
   for (i = 0; i <= R15_HARD_REG; i++)
-    if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
+    if (x86_frame_preserved_reg_p (gen_ctx, (MIR_reg_t) i)
         && bitmap_bit_p (used_hard_regs, i)) {
       new_insn
         = MIR_new_insn (ctx, MIR_MOV, _MIR_new_var_op (ctx, (MIR_reg_t) i),
@@ -1838,6 +1861,10 @@ static struct pattern patterns[] = {
   {MIR_CLZ, "r r", "F3 X 0F BD r0 R1", 0},               /* lzcnt r0,r1 (LZCNT: Haswell on) */
   {MIR_CLZS, "r r", "F3 Y 0F BD r0 R1", 0},              /* lzcnt r0d,r1d */
   {MIR_UMULH, "h2 h0 r", "X F7 /4 R2", 0},               /* mul r2: rdx:rax = rax * r2 */
+  /* lock cmpxchg m3, r2 (rax the expected value in, the old one out); the 32-bit form's old value
+     zero-extended (cmpxchg leaves rax as it was on success): */
+  {MIR_CASAL, "h0 h0 r m3", "F0 X 0F B1 r2 m3", 0},
+  {MIR_CASALS, "h0 h0 r m2", "F0 Y 0F B1 r2 m3; Y 8B r0 R0", 0},
   {MIR_SMULH, "h2 h0 r", "X F7 /5 R2", 0},               /* imul r2 */
   {MIR_FENCE, "", "0F AE F0", 0},                        /* mfence */
 
@@ -3545,7 +3572,16 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
     }
 
     gen_assert (opcode0 >= 0 && lb <= 7);
-    if (lb >= 0) opcode0 |= lb;
+    /* A register in the opcode (+r) goes in its last byte: bswap's 0F C8+r (in the first byte it was
+       lost in 0F's low bits, every bswap one of rax or r8). */
+    if (lb >= 0) {
+      if (opcode2 >= 0)
+        opcode2 |= lb;
+      else if (opcode1 >= 0)
+        opcode1 |= lb;
+      else
+        opcode0 |= lb;
+    }
     put_byte (gen_ctx, opcode0);
 
     if (opcode1 >= 0) put_byte (gen_ctx, opcode1);
@@ -3655,6 +3691,9 @@ static uint8_t *translate_finish (gen_ctx_t gen_ctx, size_t *len) {
                  (int64_t) get_label_disp (gen_ctx, lr.u.label) - (int64_t) lr.next_insn_disp, 4);
     }
   }
+  if (curr_func_item->u.func->x86_position_independent_p && VARR_LENGTH (uint64_t, abs_address_locs) != 0)
+    MIR_get_error_func (gen_ctx->ctx) (MIR_invalid_insn_error,
+                                       "position-independent code with an absolute address (a switch's table)");
   while (VARR_LENGTH (uint8_t, result_code) % 16 != 0) /* Align the pool */
     VARR_PUSH (uint8_t, result_code, 0);
   for (size_t i = 0; i < VARR_LENGTH (const_ref_t, const_refs); i++) { /* Add pool constants */
@@ -3743,9 +3782,10 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
         for (size_t opn = 0; opn < insn->nops; ++opn)
           if (insn->ops[opn].mode == MIR_OP_VAR_MEM
               && insn->ops[opn].u.var_mem.code_marker != 0) {
+            /* The marked access's insn (the client tells an access from a recipe, a MIR_USE, by it). */
             func->machine_code_marker (func->machine_code_marker_data,
                 insn->ops[opn].u.var_mem.code_marker - 1,
-                VARR_LENGTH (uint8_t, result_code), insn->ops[opn].u.var_mem.base, NULL);
+                VARR_LENGTH (uint8_t, result_code), insn->ops[opn].u.var_mem.base, insn);
             break;
           }
       ind = VARR_GET (int, insn_pattern_indexes, n++);
@@ -3780,7 +3820,10 @@ static void store_call_ref (gen_ctx_t gen_ctx, MIR_item_t ref_func_item, uint8_t
 
 static void change_calls (gen_ctx_t gen_ctx, uint8_t *base) {
   MIR_context_t ctx = gen_ctx->ctx;
-  /* changing calls to rel32 calls: */
+  /* changing calls to rel32 calls (none in position-independent code: copied, a rel32 would miss): */
+  if (curr_func_item != NULL && curr_func_item->item_type == MIR_func_item
+      && curr_func_item->u.func->x86_position_independent_p)
+    return;
   for (size_t i = 0; i < VARR_LENGTH (const_ref_t, const_refs); i++) {
     const_ref_t cr = VARR_GET (const_ref_t, const_refs, i);
     if (!cr.call_p) continue;

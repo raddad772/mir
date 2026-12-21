@@ -500,6 +500,10 @@ typedef struct MIR_func {
                                MIR_insn_t marker_insn);
   void *machine_code_marker_data;
   char x86_native_reciprocal_p;
+  /* x86-64: code that stays right when copied elsewhere whole (its constant pool with it): calls keep
+     their pool-indirect form (no rel32 rewrite), and an absolute address in the code (a switch's
+     table) is refused. */
+  char x86_position_independent_p;
   void *call_addr; /* address to call the function, it can be the same as machine_code */
   void *internal;  /* internal data structure */
   struct MIR_lref_data *first_lref; /* label addr data of the func: defined by module load */

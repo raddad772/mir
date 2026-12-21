@@ -1770,6 +1770,7 @@ static MIR_item_t new_func_arr (MIR_context_t ctx, const char *name, size_t nres
   func->machine_code_marker = NULL;
   func->machine_code_marker_data = NULL;
   func->x86_native_reciprocal_p = FALSE;
+  func->x86_position_independent_p = FALSE;
   func->first_lref = NULL;
   func_regs_init (ctx, func);
   for (size_t i = 0; i < nargs; i++) {
