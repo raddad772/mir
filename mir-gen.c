@@ -207,6 +207,7 @@ DEF_VARR (MIR_insn_t);
 struct gen_ctx {
   MIR_context_t ctx;
   int x86_guest_xmm;
+  int x86_vector_scratch; /* x86-64: the V128 scratch registers never allocated (MIR_gen_set_x86_vector_scratch) */
   unsigned optimize_level; /* 0:fast gen; 1:RA+combiner; 2: +GVN/CCP (default); >=3: everything  */
   MIR_item_t curr_func_item;
 #if !MIR_NO_GEN_DEBUG
@@ -10192,6 +10193,23 @@ void MIR_gen_set_x86_guest_xmm (MIR_context_t ctx, int enabled) {
 #endif
 }
 
+/* x86-64: the two V128 scratch registers kept out of allocation (fixed), for code with NEON words
+   (MIR_VRAW*) or the scalar FMAs, whose lowerings use them as scratch and as the third reload. */
+void MIR_gen_set_x86_vector_scratch (MIR_context_t ctx, int enabled) {
+  gen_ctx_t gen_ctx = *gen_ctx_loc (ctx);
+  assert (gen_ctx != NULL);
+#if defined(__x86_64__) || defined(_M_AMD64)
+  gen_ctx->x86_vector_scratch = enabled != 0;
+  max_int_hard_regs = max_fp_hard_regs = 0;
+  for (int i = 0; i <= MAX_HARD_REG; ++i) {
+    if (target_fixed_hard_reg_p (i)) continue;
+    target_hard_reg_type_ok_p (i, MIR_T_I32) ? max_int_hard_regs++ : max_fp_hard_regs++;
+  }
+#else
+  (void) enabled;
+#endif
+}
+
 static void generate_bb_version_machine_code (gen_ctx_t gen_ctx, bb_version_t bb_version);
 static void *bb_version_generator (gen_ctx_t gen_ctx, bb_version_t bb_version);
 
@@ -10303,6 +10321,7 @@ void MIR_gen_init (MIR_context_t ctx) {
 
   gen_ctx->ctx = ctx;
   gen_ctx->x86_guest_xmm = FALSE;
+  gen_ctx->x86_vector_scratch = FALSE;
   optimize_level = 2;
   gen_ctx->target_ctx = NULL;
   gen_ctx->data_flow_ctx = NULL;

@@ -15,7 +15,8 @@
 #define target_fixed_hard_reg_p(h) \
   (target_fixed_hard_reg_p (h) || (gen_ctx->x86_guest_xmm \
    && (((h) >= XMM0_HARD_REG && (h) <= XMM7_HARD_REG) \
-       || ((h) >= XMM12_HARD_REG && (h) <= XMM15_HARD_REG))))
+       || ((h) >= XMM12_HARD_REG && (h) <= XMM15_HARD_REG))) \
+   || (gen_ctx->x86_vector_scratch && ((h) == V128_SCRATCH_HARD_REG1 || (h) == V128_SCRATCH_HARD_REG2)))
 
 #define MOVDQA_CODE 0
 
@@ -23,12 +24,14 @@ static const MIR_reg_t FP_HARD_REG = BP_HARD_REG;
 
 #define TARGET_HAS_THIRD_RELOAD 1
 /* The insns with three inputs of one register class (all may be spilled; the class's two reload
-   registers are not enough): the third goes in the V128 scratch register, early-clobbered there. */
+   registers are not enough): the third goes in the second V128 scratch register, never allocated
+   in code that has these (MIR_gen_set_x86_vector_scratch), which no lowering of them writes before
+   reading its inputs. (An early clobber there would end the reload's life before the insn reads it.) */
 static int target_three_input_insn_p (MIR_insn_code_t code) {
-  return code == MIR_DFMA || code == MIR_DFNMS;
+  return code == MIR_DFMA || code == MIR_DFNMS || code == MIR_VRAW2T;
 }
 static MIR_reg_t target_third_reload_hreg (MIR_type_t type) {
-  return MIR_fp_type_p (type) || type == MIR_T_V128 ? V128_SCRATCH_HARD_REG1 : MIR_NON_VAR;
+  return MIR_fp_type_p (type) || type == MIR_T_V128 ? V128_SCRATCH_HARD_REG2 : MIR_NON_VAR;
 }
 
 #define TARGET_HAS_STACK_OPERAND_INSNS 1
@@ -129,6 +132,8 @@ static const MIR_insn_code_t target_io_dup_op_insn_codes[] = {
   MIR_VFCMEQ32, MIR_VFCMGT32, MIR_VFCMGE32, MIR_VZIP1_32, MIR_VZIP2_32, MIR_VSHUF32,
   MIR_VINSLO64, MIR_VINSHI64, MIR_VINSLOD, MIR_VINS32, MIR_VSSHR32I, MIR_VCMGT32,
   MIR_VADD64, MIR_VSUB64, MIR_VCMGT64, MIR_VSHL64I, MIR_VUSHR64I, MIR_VSSHR64I,
+  /* NEON words that read their destination (their op1 tied to it). */
+  MIR_VRAW1T, MIR_VRAW2T, MIR_VRAWFROMIT,
   MIR_INSN_BOUND,
 };
 
@@ -686,6 +691,7 @@ struct const_ref {
   size_t pc;             /* where rel32 address should be in code */
   size_t next_insn_disp; /* displacement of the next insn */
   size_t const_num;
+  uint64_t hi; /* the slot's second doubleword (a 128-bit constant's high half) */
 };
 
 typedef struct const_ref const_ref_t;
@@ -1870,6 +1876,14 @@ static struct pattern patterns[] = {
   {MIR_DRINTI, "r r", "@v128", 0},
   {MIR_DFMA, "r r r r", "@v128", 0},
   {MIR_DFNMS, "r r r r", "@v128", 0},
+  {MIR_VRAW0, "r X", "@vraw", 0},
+  {MIR_VRAW1, "r r X", "@vraw", 0},
+  {MIR_VRAW2, "r r r X", "@vraw", 0},
+  {MIR_VRAW1T, "r 0 r X", "@vraw", 0},
+  {MIR_VRAW2T, "r 0 r r X", "@vraw", 0},
+  {MIR_VRAWTOI, "r r X", "@vraw", 0},
+  {MIR_VRAWFROMI, "r r X", "@vraw", 0},
+  {MIR_VRAWFROMIT, "r 0 r X", "@vraw", 0},
   {MIR_BSWAP16, "r 0", "Y 0F C8 +0; Y C1 /5 R0 v10", 0}, /* bswap r32; shr r32,16 */
   {MIR_BSWAP32, "r 0", "Y 0F C8 +0", 0},                 /* bswap r32 */
   {MIR_BSWAP64, "r 0", "X 0F C8 +0", 0},                 /* bswap r64 */
@@ -2255,7 +2269,7 @@ static void target_get_early_clobbered_hard_regs (MIR_insn_t insn, MIR_reg_t *hr
              || code == MIR_LDLT || code == MIR_LDLE || code == MIR_LDGT || code == MIR_LDGE) {
     *hr1 = R8_HARD_REG;
   } else if (code == MIR_VCMHI32 || code == MIR_VFCMGT32 || code == MIR_VFCMGE32
-             || code == MIR_VSSHR64I || code == MIR_DFMA || code == MIR_DFNMS) {
+             || code == MIR_VSSHR64I) {
     *hr1 = V128_SCRATCH_HARD_REG1;
   } else if (code == MIR_VUMINV32 || code == MIR_VFCVTZS32 || code == MIR_VSMULL32LO
              || code == MIR_VSMULL32HI) {
@@ -2720,6 +2734,7 @@ static int setup_imm_addr (struct gen_ctx *gen_ctx, uint64_t v, int *mod, int *r
   cr.pc = 0;
   cr.next_insn_disp = 0;
   cr.const_num = n;
+  cr.hi = 0;
   VARR_PUSH (const_ref_t, const_refs, cr);
   return (int) VARR_LENGTH (const_ref_t, const_refs) - 1;
 }
@@ -2728,6 +2743,7 @@ static int get_max_insn_size (gen_ctx_t gen_ctx MIR_UNUSED, const char *replacem
   if (strcmp (replacement, "@packed-f32") == 0) return 512;
   if (strcmp (replacement, "@mmx-shift") == 0) return 32;
   if (strcmp (replacement, "@v128") == 0) return 64;
+  if (strcmp (replacement, "@vraw") == 0) return 160;
   const char *p, *insn_str;
   int size = 0;
 
@@ -3109,6 +3125,464 @@ static unsigned v128_imm (MIR_op_t op, unsigned mask) {
   return (unsigned) op.u.u & mask;
 }
 
+/* ---- AArch64 NEON words (MIR_VRAW*: a front end's own vector code) lowered to AVX on x86-64 ----
+   Each word, its register fields zero, is decoded and done as AVX (VEX.128) code with the same
+   result: the NEON forms a PowerPC VMX front end uses (AVX2 for the variable shifts, FMA3 for fmla,
+   F16C for fcvtn). Anything else is an error (the front end's compile declined). The V128 scratch
+   registers are early-clobbered at these insns; constants come from the pool (VEX operands need no
+   alignment). */
+enum { VX_PP_NONE = 0, VX_PP_66 = 1, VX_PP_F3 = 2, VX_PP_F2 = 3 };
+enum { VX_0F = 1, VX_0F38 = 2, VX_0F3A = 3 };
+
+/* reg = op (vvvv, rm) by the instruction's form; imm8 < 0: none. */
+static void vx (gen_ctx_t gen_ctx, unsigned pp, unsigned map, int w, unsigned opcode, unsigned reg,
+                unsigned vvvv, unsigned rm, int imm8) {
+  gen_assert (reg < 16 && vvvv < 16 && rm < 16);
+  put_byte (gen_ctx, 0xc4);
+  put_byte (gen_ctx, (((~reg >> 3) & 1) << 7) | (1 << 6) | (((~rm >> 3) & 1) << 5) | map);
+  put_byte (gen_ctx, (w ? 0x80 : 0) | ((~vvvv & 15) << 3) | pp);
+  put_byte (gen_ctx, opcode);
+  put_byte (gen_ctx, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+  if (imm8 >= 0) put_byte (gen_ctx, imm8);
+}
+
+/* The same with a 128-bit constant (lo, hi) from the pool as the rm operand (rip-relative). */
+static void vx_const (gen_ctx_t gen_ctx, unsigned pp, unsigned map, int w, unsigned opcode,
+                      unsigned reg, unsigned vvvv, uint64_t lo, uint64_t hi, int imm8) {
+  int mod, rm, n;
+  int64_t disp32;
+  gen_assert (reg < 16 && vvvv < 16);
+  n = setup_imm_addr (gen_ctx, lo, &mod, &rm, &disp32, FALSE, NULL);
+  VARR_ADDR (const_ref_t, const_refs)[n].hi = hi;
+  put_byte (gen_ctx, 0xc4);
+  put_byte (gen_ctx, (((~reg >> 3) & 1) << 7) | (1 << 6) | (1 << 5) | map);
+  put_byte (gen_ctx, (w ? 0x80 : 0) | ((~vvvv & 15) << 3) | pp);
+  put_byte (gen_ctx, opcode);
+  put_byte (gen_ctx, 0x05 | ((reg & 7) << 3)); /* mod 00, rm 101: rip + disp32 */
+  VARR_ADDR (const_ref_t, const_refs)[n].pc = VARR_LENGTH (uint8_t, result_code);
+  put_uint64 (gen_ctx, 0, 4);
+  if (imm8 >= 0) put_byte (gen_ctx, imm8);
+  VARR_ADDR (const_ref_t, const_refs)[n].next_insn_disp = VARR_LENGTH (uint8_t, result_code);
+}
+
+static uint64_t vx_splat64 (uint32_t v) { return (uint64_t) v << 32 | v; }
+/* Integer ops VEX.66.0F / 0F38 (d = a op b), packed single VEX.0F. */
+#define VXI(op, d, a, b) vx (gen_ctx, VX_PP_66, VX_0F, 0, op, d, a, b, -1)
+#define VXI38(op, d, a, b) vx (gen_ctx, VX_PP_66, VX_0F38, 0, op, d, a, b, -1)
+#define VXF(op, d, a, b) vx (gen_ctx, VX_PP_NONE, VX_0F, 0, op, d, a, b, -1)
+/* d = a op splat(v) (the constant the second operand). */
+#define VXI_K(op, d, a, v) vx_const (gen_ctx, VX_PP_66, VX_0F, 0, op, d, a, vx_splat64 (v), vx_splat64 (v), -1)
+#define VXI38_K(op, d, a, v) vx_const (gen_ctx, VX_PP_66, VX_0F38, 0, op, d, a, vx_splat64 (v), vx_splat64 (v), -1)
+#define VXF_K(op, d, a, v) vx_const (gen_ctx, VX_PP_NONE, VX_0F, 0, op, d, a, vx_splat64 (v), vx_splat64 (v), -1)
+/* d = the constant. */
+#define VX_LOAD_K(d, lo, hi) vx_const (gen_ctx, VX_PP_F3, VX_0F, 0, 0x6f, d, 0, lo, hi, -1)
+/* Shifts by an immediate: 66 0F 71/72/73 /ext ib (vvvv the destination). */
+#define VX_SHIFT(op, ext, d, a, imm) vx (gen_ctx, VX_PP_66, VX_0F, 0, op, ext, d, a, imm)
+#define VX_ZERO(x) VXI (0xef, x, x, x)
+#define VX_ONES(x) VXI (0x76, x, x, x)
+/* d = mask's sign ? b : a (vblendvps). */
+#define VX_BLENDV(d, a, b, mask) vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x4a, d, a, b, (int) ((mask) << 4))
+
+static void vraw_unknown (gen_ctx_t gen_ctx, uint32_t word) {
+  char text[96];
+  snprintf (text, sizeof text, "a NEON word with no x86-64 lowering: %08x", (unsigned) word);
+  MIR_get_error_func (gen_ctx->ctx) (MIR_invalid_insn_error, text);
+}
+
+/* NEON's v3 integer ops, by size (8, 16, 32 bits; 0: none): the one-instruction forms (0F38 ones
+   marked 0x100). */
+static int vraw_v3_simple (uint32_t base, unsigned size, unsigned *opcode) {
+  static const struct { uint32_t base; unsigned op[4]; } t[] = {
+    {0x4E208400u, {0xfc, 0xfd, 0xfe, 0xd4}}, /* add */
+    {0x6E208400u, {0xf8, 0xf9, 0xfa, 0xfb}}, /* sub */
+    {0x6E200C00u, {0xdc, 0xdd, 0, 0}},       /* uqadd */
+    {0x4E200C00u, {0xec, 0xed, 0, 0}},       /* sqadd */
+    {0x6E202C00u, {0xd8, 0xd9, 0, 0}},       /* uqsub */
+    {0x4E202C00u, {0xe8, 0xe9, 0, 0}},       /* sqsub */
+    {0x6E206400u, {0xde, 0x13e, 0x13f, 0}},  /* umax */
+    {0x4E206400u, {0x13c, 0xee, 0x13d, 0}},  /* smax */
+    {0x6E206C00u, {0xda, 0x13a, 0x13b, 0}},  /* umin */
+    {0x4E206C00u, {0x138, 0xea, 0x139, 0}},  /* smin */
+    {0x6E201400u, {0xe0, 0xe3, 0, 0}},       /* urhadd */
+    {0x6E208C00u, {0x74, 0x75, 0x76, 0x129}}, /* cmeq */
+    {0x4E203400u, {0x64, 0x65, 0x66, 0x137}}, /* cmgt */
+    {0x4E003800u, {0x60, 0x61, 0x62, 0x6c}}, /* zip1 */
+    {0x4E007800u, {0x68, 0x69, 0x6a, 0x6d}}, /* zip2 */
+  };
+  for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
+    if (t[i].base == base) {
+      *opcode = t[i].op[size];
+      return *opcode != 0;
+    }
+  return FALSE;
+}
+
+static void out_vraw (gen_ctx_t gen_ctx, MIR_insn_t insn) {
+  const MIR_op_t *ops = insn->ops;
+  const unsigned s1 = V128_SCRATCH_HARD_REG1 - XMM0_HARD_REG;
+  const unsigned s2 = V128_SCRATCH_HARD_REG2 - XMM0_HARD_REG;
+  unsigned d = 0, n = 0, m = 0, g = 0, opcode, size;
+  uint32_t w;
+  gen_assert (!gen_ctx->x86_guest_xmm);
+  switch (insn->code) {
+  case MIR_VRAW0: d = v128_xmm (ops[0]); w = (uint32_t) ops[1].u.u; break;
+  case MIR_VRAW1: d = v128_xmm (ops[0]); n = v128_xmm (ops[1]); w = (uint32_t) ops[2].u.u; break;
+  case MIR_VRAW2:
+    d = v128_xmm (ops[0]); n = v128_xmm (ops[1]); m = v128_xmm (ops[2]); w = (uint32_t) ops[3].u.u;
+    break;
+  case MIR_VRAW1T: d = v128_xmm (ops[0]); n = v128_xmm (ops[2]); w = (uint32_t) ops[3].u.u; break;
+  case MIR_VRAW2T:
+    d = v128_xmm (ops[0]); n = v128_xmm (ops[2]); m = v128_xmm (ops[3]); w = (uint32_t) ops[4].u.u;
+    break;
+  case MIR_VRAWTOI: g = v128_gpr (ops[0]); n = v128_xmm (ops[1]); w = (uint32_t) ops[2].u.u; break;
+  case MIR_VRAWFROMI: d = v128_xmm (ops[0]); g = v128_gpr (ops[1]); w = (uint32_t) ops[2].u.u; break;
+  case MIR_VRAWFROMIT: d = v128_xmm (ops[0]); g = v128_gpr (ops[2]); w = (uint32_t) ops[3].u.u; break;
+  default: gen_assert (FALSE); return;
+  }
+  if (!gen_ctx->x86_vector_scratch)
+    MIR_get_error_func (gen_ctx->ctx) (MIR_invalid_insn_error,
+                                       "NEON words on x86-64 need MIR_gen_set_x86_vector_scratch");
+
+  /* ---- Three registers, exact (FP, tbl, the logical groups) ---- */
+  switch (w & 0xFFE0FC00u) {
+  case 0x4E20D400u: VXF (0x58, d, n, m); return; /* fadd */
+  case 0x4EA0D400u: VXF (0x5c, d, n, m); return; /* fsub */
+  case 0x6E20DC00u: VXF (0x59, d, n, m); return; /* fmul */
+  case 0x6E20FC00u: VXF (0x5e, d, n, m); return; /* fdiv */
+  case 0x6E20D400u: vx (gen_ctx, VX_PP_F2, VX_0F, 0, 0x7c, d, n, m, -1); return; /* faddp: haddps */
+  case 0x4E20E400u: vx (gen_ctx, VX_PP_NONE, VX_0F, 0, 0xc2, d, n, m, 0x00); return; /* fcmeq: EQ_OQ */
+  case 0x6E20E400u: vx (gen_ctx, VX_PP_NONE, VX_0F, 0, 0xc2, d, n, m, 0x1d); return; /* fcmge: GE_OQ */
+  case 0x6EA0E400u: vx (gen_ctx, VX_PP_NONE, VX_0F, 0, 0xc2, d, n, m, 0x1e); return; /* fcmgt: GT_OQ */
+  case 0x4E20CC00u: /* fmla (tied): d += n * m, fused */
+    gen_assert (insn->code == MIR_VRAW2T);
+    vx (gen_ctx, VX_PP_66, VX_0F38, 0, 0xb8, d, n, m, -1); /* vfmadd231ps */
+    return;
+  case 0x4E20F400u: /* fmax: a NaN's (either) propagated; max(+0, -0) +0 */
+  case 0x4EA0F400u: { /* fmin: min(+0, -0) -0 */
+    const int max_p = w == 0x4E20F400u;
+    VXF (max_p ? 0x5f : 0x5d, s1, n, m);
+    VXF (max_p ? 0x5f : 0x5d, s2, m, n);
+    VXF (max_p ? 0x54 : 0x56, s1, s1, s2);                            /* andps / orps */
+    vx (gen_ctx, VX_PP_NONE, VX_0F, 0, 0xc2, s2, n, m, 0x03);         /* cmpunordps */
+    VXF (0x58, d, n, m);                                              /* addps: the NaN */
+    VX_BLENDV (d, s1, d, s2);
+    return;
+  }
+  case 0x4E000000u: /* tbl (one register): an index 16 or more 0 */
+    VXI_K (0xdc, s1, m, 0x70707070u); /* paddusb: 16-255 -> 0x80 up */
+    VXI38 (0x00, d, n, s1);           /* pshufb */
+    return;
+  case 0x4E201C00u: VXI (0xdb, d, n, m); return; /* and */
+  case 0x4E601C00u: VXI (0xdf, d, m, n); return; /* bic: n & ~m (pandn: ~vvvv & rm) */
+  case 0x4EA01C00u: VXI (0xeb, d, n, m); return; /* orr */
+  case 0x6E201C00u: VXI (0xef, d, n, m); return; /* eor */
+  case 0x6E601C00u: /* bsl (tied): d ? n : m bitwise */
+    gen_assert (insn->code == MIR_VRAW2T);
+    VXI (0xef, s1, n, m);
+    VXI (0xdb, s1, s1, d);
+    VXI (0xef, d, s1, m);
+    return;
+  default: break;
+  }
+  /* ext: n's bytes from imm on, then m's */
+  if ((w & 0xFFE08400u) == 0x6E000000u) {
+    vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x0f, d, m, n, (int) ((w >> 11) & 15)); /* palignr */
+    return;
+  }
+  /* ---- v3 integer ops by size ---- */
+  size = (w >> 22) & 3;
+  if ((w & 0x0000FC00u) != 0 && ((w >> 10) & 0x3f) != 0x01) {
+    const uint32_t base = w & 0xFF20FC00u;
+    if (vraw_v3_simple (base, size, &opcode)) {
+      if (opcode & 0x100) VXI38 (opcode & 0xff, d, n, m);
+      else VXI (opcode, d, n, m);
+      return;
+    }
+    switch (base) {
+    case 0x6E200C00u: /* uqadd .4s: the sum, all ones where it wrapped */
+      if (size != 2) break;
+      VXI (0xfe, s1, n, m);
+      VXI38 (0x3f, s2, s1, n);  /* pmaxud */
+      VXI (0x76, s2, s2, s1);   /* no wrap */
+      VXI_K (0xef, s2, s2, 0xffffffffu);
+      VXI (0xeb, d, s1, s2);
+      return;
+    case 0x6E202C00u: /* uqsub .4s */
+      if (size != 2) break;
+      VXI38 (0x3f, s1, n, m);
+      VXI (0x76, s1, s1, n);    /* n >= m */
+      VXI (0xfa, d, n, m);
+      VXI (0xdb, d, d, s1);
+      return;
+    case 0x4E200C00u: /* sqadd .4s: overflowed lanes the bound the sum's sign says */
+    case 0x4E202C00u: { /* sqsub .4s */
+      const int sub_p = base == 0x4E202C00u;
+      if (size != 2) break;
+      VXI (0xef, s2, n, m);
+      VXI (sub_p ? 0xfa : 0xfe, s1, n, m);
+      VXI (0xef, d, n, s1);
+      if (sub_p) VXI (0xdb, d, d, s2); /* (n ^ m) & (n ^ s) */
+      else VXI (0xdf, d, s2, d);       /* ~(n ^ m) & (n ^ s) */
+      VX_SHIFT (0x72, 4, s2, s1, 31);  /* psrad */
+      VXI_K (0xef, s2, s2, 0x80000000u);
+      VX_BLENDV (d, s1, s2, d);
+      return;
+    }
+    case 0x6E201400u: /* urhadd .4s: (n | m) - ((n ^ m) >> 1) */
+    case 0x4E201400u: /* srhadd */
+      if (base == 0x4E201400u && size < 2) { /* by bias: the unsigned average */
+        const uint32_t bias = size == 0 ? 0x80808080u : 0x80008000u;
+        VXI_K (0xef, s1, n, bias);
+        VXI_K (0xef, s2, m, bias);
+        VXI (size == 0 ? 0xe0 : 0xe3, d, s1, s2);
+        VXI_K (0xef, d, d, bias);
+        return;
+      }
+      if (size != 2) break;
+      VXI (0xeb, s1, n, m);
+      VXI (0xef, s2, n, m);
+      VX_SHIFT (0x72, base == 0x4E201400u ? 4 : 2, s2, s2, 1);
+      VXI (0xfa, d, s1, s2);
+      return;
+    case 0x6E203400u: { /* cmhi: n > m unsigned = !(max(n, m) == m) */
+      static const unsigned maxu[3] = {0xde, 0x13e, 0x13f}, eq[3] = {0x74, 0x75, 0x76};
+      if (size > 2) break;
+      if (maxu[size] & 0x100) VXI38 (maxu[size] & 0xff, s1, n, m);
+      else VXI (maxu[size], s1, n, m);
+      VXI (eq[size], s1, s1, m);
+      VXI_K (0xef, d, s1, 0xffffffffu);
+      return;
+    }
+    case 0x6E204400u: /* ushl .4s */
+    case 0x4E204400u: { /* sshl .4s: by each lane's signed low byte; negative: right */
+      if (size != 2) break;
+      VX_SHIFT (0x72, 6, s1, m, 24);
+      VX_SHIFT (0x72, 4, s1, s1, 24);                                         /* the count */
+      VXI38_K (0x0a, s2, s1, 0xffffffffu);                                    /* psignd: -count */
+      VXI38 (base == 0x4E204400u ? 0x46 : 0x45, s2, n, s2);                   /* vpsravd / vpsrlvd */
+      VXI38 (0x47, d, n, s1);                                                 /* vpsllvd */
+      VX_BLENDV (d, d, s2, s1);
+      return;
+    }
+    default: break;
+    }
+  }
+  /* ---- Two registers ---- */
+  switch (w & 0xFFFFFC00u) {
+  case 0x6E200800u: /* rev32 .16b */
+    vx_const (gen_ctx, VX_PP_66, VX_0F38, 0, 0x00, d, n, 0x0405060700010203ull, 0x0c0d0e0f08090a0bull, -1);
+    return;
+  case 0x6E600800u: /* rev32 .8h */
+    vx (gen_ctx, VX_PP_F2, VX_0F, 0, 0x70, d, 0, n, 0xb1);
+    vx (gen_ctx, VX_PP_F3, VX_0F, 0, 0x70, d, 0, d, 0xb1);
+    return;
+  case 0x6E205800u: VXI_K (0xef, d, n, 0xffffffffu); return;  /* not */
+  case 0x4EA09800u: VX_ZERO (s1); VXI (0x76, d, n, s1); return; /* cmeq #0 .4s */
+  case 0x6EA0B800u: VXI38_K (0x0a, d, n, 0xffffffffu); return; /* neg .4s: psignd by -1 */
+  case 0x0F10A400u: vx (gen_ctx, VX_PP_66, VX_0F38, 0, 0x23, d, 0, n, -1); return; /* sxtl .4s */
+  case 0x0F08A400u: vx (gen_ctx, VX_PP_66, VX_0F38, 0, 0x20, d, 0, n, -1); return; /* sxtl .8h */
+  case 0x4F10A400u: /* sxtl2 .4s */
+  case 0x4F08A400u: /* sxtl2 .8h */
+    vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x70, s1, 0, n, 0xee);
+    vx (gen_ctx, VX_PP_66, VX_0F38, 0, w == 0x4F10A400u ? 0x23 : 0x20, d, 0, s1, -1);
+    return;
+  case 0x6F10A400u: VX_ZERO (s1); VXI (0x69, d, n, s1); return; /* uxtl2 .4s: punpckhwd */
+  case 0x0E212800u: /* xtn .8b */
+  case 0x0E612800u: /* xtn .4h */
+    vx_const (gen_ctx, VX_PP_66, VX_0F38, 0, 0x00, d, n,
+              w == 0x0E212800u ? 0x0e0c0a0806040200ull : 0x0d0c090805040100ull, 0x8080808080808080ull, -1);
+    return;
+  case 0x4E212800u: /* xtn2 .16b (tied) */
+  case 0x4E612800u: /* xtn2 .8h */
+    gen_assert (insn->code == MIR_VRAW1T);
+    vx_const (gen_ctx, VX_PP_66, VX_0F38, 0, 0x00, s1, n,
+              w == 0x4E212800u ? 0x0e0c0a0806040200ull : 0x0d0c090805040100ull, 0x8080808080808080ull, -1);
+    VXI (0x6c, d, d, s1); /* punpcklqdq */
+    return;
+  case 0x0E614800u: VX_ZERO (s1); VXI (0x6b, d, n, s1); return; /* sqxtn .4h: packssdw */
+  case 0x4E614800u: /* sqxtn2 .8h (tied) */
+    gen_assert (insn->code == MIR_VRAW1T);
+    VXI (0x6b, s1, n, n);
+    VXI (0x6c, d, d, s1);
+    return;
+  case 0x6E31A800u: /* uminv .16b: byte 0, the others 0 */
+  case 0x6E30A800u: { /* umaxv */
+    const unsigned op = w == 0x6E31A800u ? 0xda : 0xde;
+    VX_SHIFT (0x73, 3, s1, n, 8);
+    VXI (op, s1, s1, n);
+    VX_SHIFT (0x73, 3, s2, s1, 4);
+    VXI (op, s1, s1, s2);
+    VX_SHIFT (0x73, 3, s2, s1, 2);
+    VXI (op, s1, s1, s2);
+    VX_SHIFT (0x73, 3, s2, s1, 1);
+    VXI (op, s1, s1, s2);
+    VX_SHIFT (0x73, 7, d, s1, 15);
+    VX_SHIFT (0x73, 3, d, d, 15);
+    return;
+  }
+  case 0x4E219800u: vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x08, d, 0, n, 9); return;  /* frintm */
+  case 0x4EA18800u: vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x08, d, 0, n, 10); return; /* frintp */
+  case 0x4EA19800u: vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x08, d, 0, n, 11); return; /* frintz */
+  case 0x4E218800u: vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x08, d, 0, n, 8); return;  /* frintn */
+  case 0x6EA0F800u: VXF_K (0x57, d, n, 0x80000000u); return;                       /* fneg */
+  case 0x6EA1F800u: VXF (0x51, d, 0, n); return;                                   /* fsqrt */
+  case 0x0E216800u: vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x1d, n, 0, d, 4); return;   /* fcvtn .4h: vcvtps2ph */
+  default: break;
+  }
+  /* Integer to float (scvtf/ucvtf, fixed point too) and back (fcvtzs/fcvtzu) */
+  {
+    int to_float = -1, sign = 0;
+    unsigned fbits = 0;
+    if ((w & 0xFFFFFC00u) == 0x4E21D800u || (w & 0xFFFFFC00u) == 0x6E21D800u)
+      to_float = 1, sign = (w & 0xFFFFFC00u) == 0x4E21D800u;
+    else if ((w & 0xFFFFFC00u) == 0x4EA1B800u || (w & 0xFFFFFC00u) == 0x6EA1B800u)
+      to_float = 0, sign = (w & 0xFFFFFC00u) == 0x4EA1B800u;
+    else if ((w & 0xDF80FC00u) == 0x4F00E400u && ((w >> 16) & 0x60) == 0x20)
+      to_float = 1, sign = !(w & 0x20000000u), fbits = 64 - ((w >> 16) & 0x7f);
+    else if ((w & 0xDF80FC00u) == 0x4F00FC00u && ((w >> 16) & 0x60) == 0x20)
+      to_float = 0, sign = !(w & 0x20000000u), fbits = 64 - ((w >> 16) & 0x7f);
+    if (to_float == 1) {
+      if (sign) {
+        VXF (0x5b, d, 0, n); /* cvtdq2ps */
+      } else { /* the high and low halfwords apart, exact, then one rounding in the sum */
+        VX_SHIFT (0x72, 2, s1, n, 16);
+        VXF (0x5b, s1, 0, s1);
+        VXF_K (0x59, s1, s1, 0x47800000u); /* * 65536.0f */
+        VXI_K (0xdb, s2, n, 0x0000ffffu);
+        VXF (0x5b, s2, 0, s2);
+        VXF (0x58, d, s1, s2);
+      }
+      if (fbits) VXF_K (0x59, d, d, (uint32_t) (127 - fbits) << 23); /* * 2^-fbits */
+      return;
+    }
+    if (to_float == 0) {
+      unsigned src = n;
+      if (fbits) {
+        VXF_K (0x59, d, n, (uint32_t) (127 + fbits) << 23); /* * 2^fbits */
+        src = d;
+      }
+      if (sign) { /* saturated: 2^31 and up INT32_MAX, a NaN 0 */
+        VX_LOAD_K (s1, vx_splat64 (0x4f000000u), vx_splat64 (0x4f000000u));
+        vx (gen_ctx, VX_PP_NONE, VX_0F, 0, 0xc2, s1, s1, src, 0x02); /* 2^31 <= x */
+        vx (gen_ctx, VX_PP_NONE, VX_0F, 0, 0xc2, s2, src, src, 0x07); /* ordered */
+        vx (gen_ctx, VX_PP_F3, VX_0F, 0, 0x5b, d, 0, src, -1);         /* cvttps2dq */
+        VXI (0xef, d, d, s1);
+        VXI (0xdb, d, d, s2);
+      } else { /* below 0 and NaN 0, 2^32 and up all ones */
+        VX_ZERO (s2);
+        VXF (0x5f, s1, src, s2);                                         /* max (x, 0): NaN 0 */
+        VXF_K (0x5c, s2, s1, 0x4f000000u);                               /* - 2^31 */
+        vx (gen_ctx, VX_PP_F3, VX_0F, 0, 0x5b, s2, 0, s2, -1);
+        VXI_K (0xef, s2, s2, 0x80000000u);
+        vx (gen_ctx, VX_PP_F3, VX_0F, 0, 0x5b, d, 0, s1, -1);            /* its sign: 2^31 and up */
+        VX_BLENDV (d, d, s2, d);
+        vx_const (gen_ctx, VX_PP_NONE, VX_0F, 0, 0xc2, s2, s1, vx_splat64 (0x4f800000u),
+                  vx_splat64 (0x4f800000u), 0x1d);                       /* x >= 2^32 */
+        VXI (0xeb, d, d, s2);
+      }
+      return;
+    }
+  }
+  /* Shifts by an immediate (.4s) */
+  if ((w & 0xFFC0FC00u) == 0x4F005400u && ((w >> 16) & 0x60) == 0x20) { /* shl */
+    VX_SHIFT (0x72, 6, d, n, (int) (((w >> 16) & 0x7f) - 32));
+    return;
+  }
+  if ((w & 0xFFC0FC00u) == 0x6F000400u && ((w >> 16) & 0x60) == 0x20) { /* ushr */
+    VX_SHIFT (0x72, 2, d, n, (int) (64 - ((w >> 16) & 0x7f)));
+    return;
+  }
+  /* dup (element): by imm5's lowest set bit */
+  if ((w & 0xFFE0FC00u) == 0x4E000400u) {
+    const unsigned imm5 = (w >> 16) & 31;
+    if (imm5 & 1) {
+      const uint64_t b = (imm5 >> 1) * 0x0101010101010101ull;
+      vx_const (gen_ctx, VX_PP_66, VX_0F38, 0, 0x00, d, n, b, b, -1);
+    } else if (imm5 & 2) {
+      const unsigned k = imm5 >> 2;
+      const uint64_t b = (uint64_t) ((2 * k) | (2 * k + 1) << 8) * 0x0001000100010001ull;
+      vx_const (gen_ctx, VX_PP_66, VX_0F38, 0, 0x00, d, n, b, b, -1);
+    } else if (imm5 & 4) {
+      vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x70, d, 0, n, (int) ((imm5 >> 3) * 0x55));
+    } else if (imm5 & 8) {
+      const unsigned k = imm5 >> 4;
+      vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x70, d, 0, n, (int) ((2 * k) | (2 * k + 1) << 2 | (2 * k) << 4 | (2 * k + 1) << 6));
+    } else {
+      vraw_unknown (gen_ctx, w);
+    }
+    return;
+  }
+  /* ins (element), one word lane to another (tied) */
+  if ((w & 0xFFE08400u) == 0x6E000400u && ((w >> 16) & 7) == 4) {
+    const unsigned di = (w >> 19) & 3, si = (w >> 13) & 3;
+    gen_assert (insn->code == MIR_VRAW1T);
+    vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x21, d, d, n, (int) (si << 6 | di << 4)); /* insertps */
+    return;
+  }
+  /* movi .4s (a byte shifted) and fmov .4s (an FP immediate) */
+  if ((w & 0xFFF80C00u) == 0x4F000400u) {
+    const unsigned cmode = (w >> 12) & 15, imm8 = ((w >> 16) & 7) << 5 | ((w >> 5) & 31);
+    uint32_t v;
+    if (cmode == 15) {
+      const unsigned b = (imm8 >> 6) & 1;
+      const uint32_t exp8 = (uint32_t) (!b) << 7 | (b ? 0x7c : 0) | ((imm8 >> 4) & 3);
+      v = (uint32_t) (imm8 >> 7) << 31 | exp8 << 23 | (uint32_t) (imm8 & 15) << 19;
+    } else if (cmode <= 6 && !(cmode & 1)) {
+      v = (uint32_t) imm8 << (cmode / 2 * 8);
+    } else {
+      vraw_unknown (gen_ctx, w);
+      return;
+    }
+    VX_LOAD_K (d, vx_splat64 (v), vx_splat64 (v));
+    return;
+  }
+  /* To general registers */
+  if (insn->code == MIR_VRAWTOI) {
+    switch (w & 0xFFFFFC00u) {
+    case 0x4E183C00u: vx (gen_ctx, VX_PP_66, VX_0F3A, 1, 0x16, n, 0, g, 1); return; /* umov x, v.d[1]: pextrq */
+    case 0x0E1C3C00u: vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x16, n, 0, g, 3); return; /* umov w, v.s[3]: pextrd */
+    case 0x1E260000u: vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x7e, n, 0, g, -1); return;  /* fmov w, s: movd */
+    case 0x9E660000u: vx (gen_ctx, VX_PP_66, VX_0F, 1, 0x7e, n, 0, g, -1); return;  /* fmov x, d: movq */
+    default: vraw_unknown (gen_ctx, w); return;
+    }
+  }
+  /* From general registers */
+  if (insn->code == MIR_VRAWFROMI || insn->code == MIR_VRAWFROMIT) {
+    switch (w & 0xFFFFFC00u) {
+    case 0x9E670000u: vx (gen_ctx, VX_PP_66, VX_0F, 1, 0x6e, d, 0, g, -1); return; /* fmov d, x: movq */
+    case 0x4E181C00u: vx (gen_ctx, VX_PP_66, VX_0F3A, 1, 0x22, d, d, g, 1); return; /* ins v.d[1], x */
+    case 0x4E1C1C00u: vx (gen_ctx, VX_PP_66, VX_0F3A, 0, 0x22, d, d, g, 3); return; /* ins v.s[3], w */
+    case 0x4E040C00u: /* dup .4s, w */
+      vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x6e, d, 0, g, -1);
+      vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x70, d, 0, d, 0);
+      return;
+    case 0x4E010C00u: /* dup .16b, w */
+      vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x6e, d, 0, g, -1);
+      VX_ZERO (s1);
+      VXI38 (0x00, d, d, s1);
+      return;
+    case 0x4E020C00u: /* dup .8h, w */
+      vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x6e, d, 0, g, -1);
+      vx (gen_ctx, VX_PP_F2, VX_0F, 0, 0x70, d, 0, d, 0);
+      vx (gen_ctx, VX_PP_66, VX_0F, 0, 0x70, d, 0, d, 0);
+      return;
+    default: vraw_unknown (gen_ctx, w); return;
+    }
+  }
+  vraw_unknown (gen_ctx, w);
+}
+#undef VXI
+#undef VXI38
+#undef VXF
+#undef VXI_K
+#undef VXI38_K
+#undef VXF_K
+#undef VX_LOAD_K
+#undef VX_SHIFT
+#undef VX_ZERO
+#undef VX_ONES
+#undef VX_BLENDV
+
 static void out_v128 (gen_ctx_t gen_ctx, MIR_insn_t insn) {
   const MIR_op_t *ops = insn->ops;
   const unsigned s1 = V128_SCRATCH_HARD_REG1 - XMM0_HARD_REG;
@@ -3145,6 +3619,8 @@ static void out_v128 (gen_ctx_t gen_ctx, MIR_insn_t insn) {
     return;
   case MIR_DFMA:   /* d = a * c + b: vfmadd231sd (B9) / vfmadd213sd (A9) */
   case MIR_DFNMS: { /* d = a * c - b: vfmsub231sd (BB) / vfmsub213sd (AB) */
+    if (!gen_ctx->x86_vector_scratch) /* the third reload's register must be one never allocated */
+      MIR_get_error_func (gen_ctx->ctx) (MIR_invalid_insn_error, "DFMA on x86-64 needs MIR_gen_set_x86_vector_scratch");
     const unsigned a = v128_xmm (ops[1]), c = v128_xmm (ops[2]), bb = v128_xmm (ops[3]);
     const int sub = insn->code == MIR_DFNMS;
     d = v128_xmm (ops[0]);
@@ -3318,6 +3794,10 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
   }
   if (strcmp (replacement, "@v128") == 0) {
     out_v128 (gen_ctx, insn);
+    return;
+  }
+  if (strcmp (replacement, "@vraw") == 0) {
+    out_vraw (gen_ctx, insn);
     return;
   }
   if (strcmp (replacement, "@mmx-shift") == 0) {
@@ -3757,7 +4237,7 @@ static uint8_t *translate_finish (gen_ctx_t gen_ctx, size_t *len) {
     set_int64 (VARR_ADDR (uint8_t, result_code) + cr.pc,
                VARR_LENGTH (uint8_t, result_code) - cr.next_insn_disp, 4);
     put_uint64 (gen_ctx, VARR_GET (uint64_t, const_pool, cr.const_num), 8);
-    put_uint64 (gen_ctx, 0, 8); /* keep 16 bytes align */
+    put_uint64 (gen_ctx, cr.hi, 8); /* keep 16 bytes align (or a 128-bit constant's high half) */
   }
   *len = VARR_LENGTH (uint8_t, result_code);
   return VARR_ADDR (uint8_t, result_code);
@@ -3994,7 +4474,7 @@ static uint8_t *target_bb_translate_finish (gen_ctx_t gen_ctx, size_t *len) {
     set_int64 (VARR_ADDR (uint8_t, result_code) + cr.pc,
                VARR_LENGTH (uint8_t, result_code) - cr.next_insn_disp, 4);
     put_uint64 (gen_ctx, VARR_GET (uint64_t, const_pool, cr.const_num), 8);
-    put_uint64 (gen_ctx, 0, 8); /* keep 16 bytes align */
+    put_uint64 (gen_ctx, cr.hi, 8); /* keep 16 bytes align (or a 128-bit constant's high half) */
   }
   *len = VARR_LENGTH (uint8_t, result_code);
   return VARR_ADDR (uint8_t, result_code);
