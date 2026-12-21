@@ -21,6 +21,16 @@
 
 static const MIR_reg_t FP_HARD_REG = BP_HARD_REG;
 
+#define TARGET_HAS_THIRD_RELOAD 1
+/* The insns with three inputs of one register class (all may be spilled; the class's two reload
+   registers are not enough): the third goes in the V128 scratch register, early-clobbered there. */
+static int target_three_input_insn_p (MIR_insn_code_t code) {
+  return code == MIR_DFMA || code == MIR_DFNMS;
+}
+static MIR_reg_t target_third_reload_hreg (MIR_type_t type) {
+  return MIR_fp_type_p (type) || type == MIR_T_V128 ? V128_SCRATCH_HARD_REG1 : MIR_NON_VAR;
+}
+
 #define TARGET_HAS_STACK_OPERAND_INSNS 1
 static int target_stack_operand_insn_p (MIR_insn_t insn) {
   return insn->code >= MIR_F32ADD && insn->code <= MIR_I32X2TOF32;
@@ -1856,6 +1866,10 @@ static struct pattern patterns[] = {
   {MIR_VUSHR64I, "r 0 X", "@v128", 0},
   {MIR_VSSHR64I, "r 0 X", "@v128", 0},
   {MIR_FPCTL, "r", "@v128", 0},
+  {MIR_FPCTLSET, "r", "@v128", 0},
+  {MIR_DRINTI, "r r", "@v128", 0},
+  {MIR_DFMA, "r r r r", "@v128", 0},
+  {MIR_DFNMS, "r r r r", "@v128", 0},
   {MIR_BSWAP16, "r 0", "Y 0F C8 +0; Y C1 /5 R0 v10", 0}, /* bswap r32; shr r32,16 */
   {MIR_BSWAP32, "r 0", "Y 0F C8 +0", 0},                 /* bswap r32 */
   {MIR_BSWAP64, "r 0", "X 0F C8 +0", 0},                 /* bswap r64 */
@@ -2241,7 +2255,7 @@ static void target_get_early_clobbered_hard_regs (MIR_insn_t insn, MIR_reg_t *hr
              || code == MIR_LDLT || code == MIR_LDLE || code == MIR_LDGT || code == MIR_LDGE) {
     *hr1 = R8_HARD_REG;
   } else if (code == MIR_VCMHI32 || code == MIR_VFCMGT32 || code == MIR_VFCMGE32
-             || code == MIR_VSSHR64I) {
+             || code == MIR_VSSHR64I || code == MIR_DFMA || code == MIR_DFNMS) {
     *hr1 = V128_SCRATCH_HARD_REG1;
   } else if (code == MIR_VUMINV32 || code == MIR_VFCVTZS32 || code == MIR_VSMULL32LO
              || code == MIR_VSMULL32HI) {
@@ -3070,6 +3084,16 @@ static void v128_rr (gen_ctx_t gen_ctx, unsigned prefix, unsigned opcode, int w,
   if (imm8 >= 0) put_byte (gen_ctx, imm8);
 }
 
+/* A scalar double FMA3 instruction (VEX.LIG.66.0F38.W1 op /r): reg = reg op (vvvv, rm) by the form. */
+static void vex_fma_sd (gen_ctx_t gen_ctx, unsigned opcode, unsigned reg, unsigned vvvv, unsigned rm) {
+  gen_assert (reg < 16 && vvvv < 16 && rm < 16);
+  put_byte (gen_ctx, 0xc4);
+  put_byte (gen_ctx, (((~reg >> 3) & 1) << 7) | (1 << 6) | (((~rm >> 3) & 1) << 5) | 0x02);
+  put_byte (gen_ctx, 0x80 | ((~vvvv & 15) << 3) | 0x01);
+  put_byte (gen_ctx, opcode);
+  put_byte (gen_ctx, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+}
+
 static unsigned v128_xmm (MIR_op_t op) {
   gen_assert (op.mode == MIR_OP_VAR && op.u.var >= XMM0_HARD_REG && op.u.var <= XMM15_HARD_REG);
   return op.u.var - XMM0_HARD_REG;
@@ -3102,6 +3126,36 @@ static void out_v128 (gen_ctx_t gen_ctx, MIR_insn_t insn) {
     put_byte (gen_ctx, 0x04 | ((g & 7) << 3));
     put_byte (gen_ctx, 0x24);
     for (size_t k = 0; k < sizeof release; k++) put_byte (gen_ctx, release[k]);
+    return;
+  }
+  case MIR_FPCTLSET: { /* lea rsp,[rsp-16]; mov [rsp],r32; ldmxcsr [rsp]; lea rsp,[rsp+16] */
+    const unsigned g = v128_gpr (ops[0]);
+    static const uint8_t reserve[] = {0x48, 0x8d, 0x64, 0x24, 0xf0};
+    static const uint8_t load_release[] = {0x0f, 0xae, 0x14, 0x24, 0x48, 0x8d, 0x64, 0x24, 0x10};
+    for (size_t k = 0; k < sizeof reserve; k++) put_byte (gen_ctx, reserve[k]);
+    if (g >= 8) put_byte (gen_ctx, 0x44);
+    put_byte (gen_ctx, 0x89);
+    put_byte (gen_ctx, 0x04 | ((g & 7) << 3));
+    put_byte (gen_ctx, 0x24);
+    for (size_t k = 0; k < sizeof load_release; k++) put_byte (gen_ctx, load_release[k]);
+    return;
+  }
+  case MIR_DRINTI: /* roundsd: the MXCSR rounding */
+    v128_rr (gen_ctx, 0x66, 0x0f3a0b, FALSE, v128_xmm (ops[0]), v128_xmm (ops[1]), 0x4);
+    return;
+  case MIR_DFMA:   /* d = a * c + b: vfmadd231sd (B9) / vfmadd213sd (A9) */
+  case MIR_DFNMS: { /* d = a * c - b: vfmsub231sd (BB) / vfmsub213sd (AB) */
+    const unsigned a = v128_xmm (ops[1]), c = v128_xmm (ops[2]), bb = v128_xmm (ops[3]);
+    const int sub = insn->code == MIR_DFNMS;
+    d = v128_xmm (ops[0]);
+    if (d == bb) {
+      vex_fma_sd (gen_ctx, sub ? 0xbb : 0xb9, d, a, c); /* d = a * c +- d */
+    } else if (d == c) {
+      vex_fma_sd (gen_ctx, sub ? 0xab : 0xa9, d, a, bb); /* d = a * d +- b */
+    } else {
+      if (d != a) v128_rr (gen_ctx, 0x66, 0x0f28, FALSE, d, a, -1); /* movapd d,a */
+      vex_fma_sd (gen_ctx, sub ? 0xab : 0xa9, d, c, bb); /* d = c * d +- b */
+    }
     return;
   }
   case MIR_VDUP32:
