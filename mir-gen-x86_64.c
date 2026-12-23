@@ -1191,10 +1191,6 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       insn->ops[0] = insn->ops[1] = areg_op;
       break;
     }
-    case MIR_MOD:
-    case MIR_UMOD:
-    case MIR_MODS:
-    case MIR_UMODS:
     case MIR_CASAL:
     case MIR_CASALS: {
       /* lock cmpxchg: the expected value in rax, the old one back in it. */
@@ -1208,6 +1204,10 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       insn->ops[0] = areg_op;
       break;
     }
+    case MIR_MOD:
+    case MIR_UMOD:
+    case MIR_MODS:
+    case MIR_UMODS:
     case MIR_UMULH:
     case MIR_SMULH: {
       /* Divide uses ax/dx as operands: */
