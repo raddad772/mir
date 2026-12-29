@@ -5485,6 +5485,7 @@ static edge_t find_loop_entry_edge (bb_t loop_entry) {
 static void create_preheader_from_edge (gen_ctx_t gen_ctx, edge_t e, loop_node_t loop) {
   bb_t new_bb = create_bb (gen_ctx, NULL), prev_bb;
   loop_node_t bb_loop_node = create_loop_node (gen_ctx, new_bb), parent = loop->parent;
+  edge_t new_e;
 
   add_new_bb (gen_ctx, new_bb);
   DLIST_REMOVE (bb_t, curr_cfg->bbs, new_bb);
@@ -5500,7 +5501,11 @@ static void create_preheader_from_edge (gen_ctx_t gen_ctx, edge_t e, loop_node_t
   bb_loop_node->u.preheader_loop = loop;
   loop->u.preheader = bb_loop_node;
   create_edge (gen_ctx, e->src, new_bb, TRUE, FALSE); /* fall through should be the 1st edge */
-  create_edge (gen_ctx, new_bb, e->dst, TRUE, FALSE);
+  /* A phi's operands go by the order of its block's in edges: the new edge takes the old one's
+     place there, which is not the first where the loop's back edge comes before the entry. */
+  new_e = create_edge (gen_ctx, new_bb, e->dst, TRUE, FALSE);
+  DLIST_REMOVE (in_edge_t, e->dst->in_edges, new_e);
+  DLIST_INSERT_BEFORE (in_edge_t, e->dst->in_edges, e, new_e);
   delete_edge (gen_ctx, e);
 }
 
