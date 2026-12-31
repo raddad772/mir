@@ -4894,8 +4894,9 @@ static uint8_t *add_code (MIR_context_t ctx MIR_UNUSED, code_holder_t *ch_ptr, c
   MIR_code_reloc_t reloc;
   reloc.offset = 0;
   reloc.value = code;
-  _MIR_set_code (ctx->code_alloc, (size_t) ch_ptr->start, ch_ptr->bound - ch_ptr->start, mem, 1,
-                 &reloc, code_len);
+  /* The bytes written, not the holder: an allocator that tells the instruction cache of what it
+     protects is not told of the whole holder for each addition. */
+  _MIR_set_code (ctx->code_alloc, (size_t) mem, code_len, mem, 1, &reloc, code_len);
   _MIR_flush_code_cache (mem, ch_ptr->free);
   return mem;
 }
@@ -4934,12 +4935,10 @@ uint8_t *_MIR_publish_thunk (MIR_context_t ctx, const uint8_t *code,
   allocation_len = entry_offset + code_len;
   ch_ptr->free += allocation_len;
   mir_assert (ch_ptr->free <= ch_ptr->bound);
-  MIR_mem_protect (ctx->code_alloc, ch_ptr->start, ch_ptr->bound - ch_ptr->start,
-                   PROT_WRITE_EXEC);
+  MIR_mem_protect (ctx->code_alloc, allocation, allocation_len, PROT_WRITE_EXEC);
   memset (allocation, 0, entry_offset);
   memcpy (entry, code, code_len);
-  MIR_mem_protect (ctx->code_alloc, ch_ptr->start, ch_ptr->bound - ch_ptr->start,
-                   PROT_READ_EXEC);
+  MIR_mem_protect (ctx->code_alloc, allocation, allocation_len, PROT_READ_EXEC);
   _MIR_flush_code_cache (entry, entry + code_len);
   mir_assert (entry - prefix_size >= allocation && entry + code_len <= ch_ptr->free);
   return entry;

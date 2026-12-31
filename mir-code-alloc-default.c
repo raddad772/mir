@@ -35,7 +35,9 @@ int default_mem_protect (void *addr, size_t len, MIR_mem_protect_t prot,
                          void *user_data CODE_ALLOC_UNUSED) {
   int native_prot = get_native_mem_protect_flags (prot);
 #if !defined(__APPLE__) || !defined(__aarch64__)
-  return mprotect (addr, len, native_prot);
+  /* mprotect takes whole pages: from the page the range starts in (see MIR_code_alloc).  */
+  size_t page = (size_t) sysconf (_SC_PAGESIZE), start = (size_t) addr / page * page;
+  return mprotect ((void *) start, (size_t) addr + len - start, native_prot);
 #else
   if ((native_prot & PROT_WRITE) && pthread_jit_write_protect_supported_np ())
     pthread_jit_write_protect_np (FALSE);

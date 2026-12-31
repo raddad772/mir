@@ -18,6 +18,9 @@ typedef enum MIR_mem_protect {
   PROT_READ_EXEC
 } MIR_mem_protect_t;
 
+/* mem_protect is given the bytes about to be written or just written, which need not start or end
+   on a page: an allocator that protects by pages takes the pages the range touches, and one that
+   tells the instruction cache of new code is told of no more than was written.  */
 typedef struct MIR_code_alloc {
   void *(*mem_map) (size_t, void *);
   int (*mem_unmap) (void *, size_t, void *);
